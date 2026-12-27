@@ -98,13 +98,13 @@ railway up
 
 #### Option D: Self-Hosted (Your Own Server)
 
-```bash
-# Install dependencies
-pip install flask flask-cors flask-caching
+`api_server.py` uses only the Python standard library (PEP 3333 WSGI callable + built-in threaded HTTP server), so no Flask packages are required.
 
-# Run server
+```bash
+# Run server directly with Python 3.9+
 python api_server.py
 
+# Or run behind any WSGI server (e.g., gunicorn api_server:app)
 # Use systemd or Docker to keep it running
 ```
 
@@ -219,16 +219,24 @@ curl https://your-api.com/api/today
 ```
 
 ### `/api/generate?mode=pure`
-Generate numbers (pure, driven, or thai)
+Generate numbers (`pure`, `driven`, or `thai`) using the active dataset snapshot sample
 ```bash
-curl https://your-api.com/api/generate?mode=data_driven
+curl "https://your-api.com/api/generate?mode=driven"
 ```
 
-### `/health`
-Health check
+### `/health` (Liveness)
+Process liveness check (returns `200 OK` while the process is running, with additive `live`, `ready`, `data_status`, and `snapshot` metadata)
 ```bash
 curl https://your-api.com/health
 ```
+
+### `/ready` (Data Readiness)
+Dataset readiness check (returns `200 OK` only when a valid snapshot is loaded and healthy; returns `503 Service Unavailable` when the CSV is missing/malformed, degraded after a malformed replacement, or older than `LOTTERY_API_MAX_DATA_AGE_DAYS`)
+```bash
+curl https://your-api.com/ready
+```
+
+All data endpoints (`/api/info`, `/api/history`, `/api/stats`, `/api/generate`) derive from the same immutable validated snapshot and trailing sample window (default 3 years from the snapshot's latest draw), and include additive `snapshot` metadata (`version`, `start_date`, `end_date`, `sample`, `stale`, `degraded`, `data_status`, `reload_error`) plus the `X-Snapshot-Version` response header.
 
 ---
 
@@ -315,16 +323,22 @@ python -m http.server 8000
 
 ## 📊 Environment Variables
 
-Set these for deployed API:
+Configure the API server via environment variables:
 
 ```bash
-# Heroku
-heroku config:set FLASK_ENV=production
-
-# Railway / Render (set in dashboard)
-FLASK_ENV=production
-PORT=5000  # or whatever port they assign
+PORT=5000                                   # Listening port (default: 5000)
+HOST=0.0.0.0                                # Bind host (default: 0.0.0.0)
+LOTTERY_API_CSV_PATH=lottery_results.csv    # Path to dataset CSV
+LOTTERY_API_REFRESH_POLICY=ttl              # "ttl" (bounded periodic check, default) or "pinned"
+LOTTERY_API_REFRESH_INTERVAL_SECONDS=3600   # Refresh check interval for "ttl" policy (0..86400)
+LOTTERY_API_MAX_DATA_AGE_DAYS=              # Optional max age (days) of latest draw before /ready returns 503
+LOTTERY_API_WINDOW_YEARS=3                  # Trailing analysis sample window in years (default: 3)
 ```
+
+### Snapshot Refresh & Malformed Replacement Policy
+
+- **`ttl` (default)**: Checks the CSV file at most once per `LOTTERY_API_REFRESH_INTERVAL_SECONDS`. When the file's SHA-256 hash changes, the replacement CSV is fully validated before atomically swapping the active snapshot. If a replacement is missing, unreadable, or malformed, the API keeps serving the last-known-good snapshot with `snapshot.stale=true`, `snapshot.degraded=true`, `Cache-Control: no-store`, and `GET /ready` returning `503` until a valid file is restored.
+- **`pinned`**: Loads and validates the CSV once and pins that exact snapshot version for the lifetime of the process without automatic reloads.
 
 ---
 
@@ -372,7 +386,7 @@ Once deployed, monitor:
 
 - [ ] Files copied to GitHub Pages repo
 - [ ] API server deployed and running
-- [ ] `/api/health` returns 200 OK
+- [ ] `/health` returns 200 OK (liveness) and `/ready` returns 200 OK (data readiness)
 - [ ] `/api/history` returns valid data
 - [ ] Generator UI loads without errors
 - [ ] All 3 modes (Pure, Data-Driven, Thai) work

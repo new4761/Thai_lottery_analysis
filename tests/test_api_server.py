@@ -1,0 +1,690 @@
+"""
+Synthetic-fixture tests for the optional reporting and generator API server.
+
+Verifies:
+- Stdlib-only import and local WSGI/HTTP startup (no Flask required)
+- Liveness (/health) vs data readiness (/ready) separation
+- Backward-compatible response keys plus additive snapshot metadata
+- Snapshot and sample-window consistency across all endpoints
+- Bounded TTL refresh, malformed/missing replacement fallback, and recovery
+- Explicitly pinned snapshot policy
+- Data-age staleness threshold handling
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import random
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import api_server
+
+
+FIELDNAMES = [
+    "date",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "last2",
+    "last3f",
+    "last3b",
+    "near1",
+]
+
+
+def _make_row(
+    date: str,
+    first: str,
+    second: str = "200001,200002",
+    third: str = "300001",
+    fourth: str = "400001",
+    fifth: str = "500001",
+    last2: str = "12",
+    last3f: str = "123",
+    last3b: str = "456",
+    near1: str = "100000",
+) -> dict[str, str]:
+    return {
+        "date": date,
+        "first": first,
+        "second": second,
+        "third": third,
+        "fourth": fourth,
+        "fifth": fifth,
+        "last2": last2,
+        "last3f": last3f,
+        "last3b": last3b,
+        "near1": near1,
+    }
+
+
+def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _wsgi_call(
+    app: api_server.LotteryAPIApp,
+    method: str,
+    path: str,
+    query_string: str = "",
+) -> tuple[int, dict[str, str], dict | None]:
+    captured: dict[str, object] = {}
+
+    def start_response(status: str, headers: list[tuple[str, str]]) -> None:
+        captured["status"] = int(status.split(" ", 1)[0])
+        captured["headers"] = dict(headers)
+
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "QUERY_STRING": query_string,
+        "wsgi.input": BytesIO(b""),
+        "wsgi.errors": BytesIO(),
+        "wsgi.version": (1, 0),
+        "wsgi.url_scheme": "http",
+        "wsgi.multithread": True,
+        "wsgi.multiprocess": False,
+        "wsgi.run_once": False,
+    }
+    body = b"".join(app(environ, start_response))
+    payload = json.loads(body.decode("utf-8")) if body else None
+    return int(captured["status"]), dict(captured["headers"]), payload
+
+
+class ApiServerSyntheticFixtureTests(unittest.TestCase):
+    """End-to-end API behavior tests using isolated synthetic CSV fixtures."""
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.tmp_path = Path(self.temp_dir.name)
+        self.today = datetime.date(2025, 5, 1)
+        self.monotonic_now = [1000.0]
+        self.wall_now = [datetime.datetime(2025, 5, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)]
+
+    def _today(self) -> datetime.date:
+        return self.today
+
+    def _mono(self) -> float:
+        return self.monotonic_now[0]
+
+    def _wall(self) -> datetime.datetime:
+        return self.wall_now[0]
+
+    def _build_mixed_window_fixture(self, csv_path: Path) -> None:
+        # Deliberately unsorted order, spanning 2015 (outside 3-year window) and 2024-2025 (inside).
+        rows = [
+            _make_row("2024-04-16", "111111", last2="11", last3f="111", last3b="112"),
+            _make_row("2015-01-16", "999999", last2="99", last3f="999", last3b="998"),
+            _make_row("2025-04-13", "111111", last2="11", last3f="111", last3b="112"),  # Songkran holiday
+            _make_row("2015-02-01", "999999", last2="99", last3f="999", last3b="998"),
+            _make_row("2015-02-16", "999999", last2="99", last3f="999", last3b="998"),
+            _make_row("2024-12-25", "222222", last2="22", last3f="222", last3b="223"),  # Cultural date
+        ]
+        _write_csv(csv_path, rows)
+
+    def test_module_import_and_live_http_server_startup(self) -> None:
+        csv_path = self.tmp_path / "synthetic.csv"
+        self._build_mixed_window_fixture(csv_path)
+
+        app = api_server.create_app(
+            csv_path=csv_path,
+            refresh_policy="ttl",
+            refresh_interval_seconds=120,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+            eager_load=True,
+        )
+        server = app.make_server(host="127.0.0.1", port=0, quiet=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=2)))
+
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        with urlopen(f"{base}/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+            self.assertTrue(resp.headers.get("X-Snapshot-Version", "").startswith("sha256:"))
+            health = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["message"], "Thai Lottery API running")
+            self.assertTrue(health["live"])
+            self.assertTrue(health["ready"])
+
+        with urlopen(f"{base}/ready", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            ready = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(ready["status"], "ready")
+            self.assertTrue(ready["ready"])
+
+        # CORS preflight OPTIONS
+        options_req = Request(f"{base}/api/history", method="OPTIONS")
+        with urlopen(options_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 204)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+
+        # 404 unknown route
+        with self.assertRaises(HTTPError) as ctx_404:
+            urlopen(f"{base}/api/does-not-exist", timeout=5)
+        try:
+            self.assertEqual(ctx_404.exception.code, 404)
+            body_404 = json.loads(ctx_404.exception.read().decode("utf-8"))
+            self.assertEqual(body_404["error"], "Endpoint not found")
+            self.assertIn("/ready", body_404["message"])
+        finally:
+            ctx_404.exception.close()
+
+        # 405 unsupported method
+        post_req = Request(f"{base}/api/info", method="POST", data=b"")
+        with self.assertRaises(HTTPError) as ctx_405:
+            urlopen(post_req, timeout=5)
+        try:
+            self.assertEqual(ctx_405.exception.code, 405)
+        finally:
+            ctx_405.exception.close()
+
+    def test_all_endpoints_share_exact_same_snapshot_and_sample_window(self) -> None:
+        csv_path = self.tmp_path / "synthetic.csv"
+        self._build_mixed_window_fixture(csv_path)
+
+        app = api_server.create_app(
+            csv_path=csv_path,
+            refresh_policy="ttl",
+            refresh_interval_seconds=600,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+        )
+
+        status_info, headers_info, info = _wsgi_call(app, "GET", "/api/info")
+        status_hist, headers_hist, history = _wsgi_call(app, "GET", "/api/history")
+        status_stats, headers_stats, stats = _wsgi_call(app, "GET", "/api/stats")
+        status_gen, headers_gen, generated = _wsgi_call(app, "GET", "/api/generate", "mode=driven")
+
+        self.assertEqual((status_info, status_hist, status_stats, status_gen), (200, 200, 200, 200))
+
+        # All endpoints expose identical snapshot version and SHA-256
+        versions = {
+            info["snapshot"]["version"],
+            history["snapshot"]["version"],
+            stats["snapshot"]["version"],
+            generated["snapshot"]["version"],
+            headers_info["X-Snapshot-Version"],
+            headers_hist["X-Snapshot-Version"],
+            headers_stats["X-Snapshot-Version"],
+            headers_gen["X-Snapshot-Version"],
+        }
+        self.assertEqual(len(versions), 1)
+
+        # /api/info preserves full dataset overview keys AND reports sample window
+        self.assertEqual(info["data"]["total_draws"], 6)
+        self.assertEqual(info["data"]["start_date"], "2015-01-16")
+        self.assertEqual(info["data"]["end_date"], "2025-04-13")
+        self.assertEqual(info["data"]["years_covered"], 11)
+        self.assertEqual(info["sample"]["draw_count"], 3)
+        self.assertEqual(info["sample"]["start_date"], "2024-04-16")
+        self.assertEqual(info["sample"]["end_date"], "2025-04-13")
+        self.assertEqual(info["sample"]["period"], "3-year (2024-2025)")
+        self.assertIn("pure_random", info["generator"]["modes"])
+        self.assertIn("data_driven", info["generator"]["modes"])
+        self.assertIn("thai_aware", info["generator"]["modes"])
+
+        # /api/history uses the 3-year sample (NOT 2015 draws!) and dynamic period
+        self.assertEqual(history["status"], "success")
+        self.assertEqual(history["period"], "3-year (2024-2025)")
+        self.assertEqual(history["cache_seconds"], 600)
+        self.assertEqual(history["data"]["first"]["total_appearances"], 3)
+        self.assertEqual(history["data"]["first"]["hot"][0], "111111")
+        self.assertNotIn("999999", history["data"]["first"]["hot"])
+
+        # /api/stats uses the EXACT same 3-year sample across prize_analysis, temporal, and holidays
+        self.assertEqual(stats["status"], "success")
+        self.assertEqual(stats["period"], "3-year (2024-2025)")
+        self.assertEqual(stats["prize_analysis"]["first"]["total_appearances"], 3)
+        self.assertEqual(stats["prize_analysis"]["first"]["most_common"], {"number": "111111", "count": 2})
+        self.assertEqual(sum(stats["temporal"]["draws_by_season"].values()), 3)
+        holiday_sum = (
+            stats["holidays"]["draws_on_holidays"]
+            + stats["holidays"]["draws_on_cultural_dates"]
+            + stats["holidays"]["regular_draws"]
+        )
+        self.assertEqual(holiday_sum, 3)
+        self.assertEqual(stats["holidays"]["draws_on_holidays"], 1)  # 2025-04-13 Songkran
+        self.assertEqual(stats["holidays"]["draws_on_cultural_dates"], 1)  # 2024-12-25 Christmas
+        self.assertEqual(stats["holidays"]["regular_draws"], 1)  # 2024-04-16
+
+        # /api/generate driven mode pulls hot numbers from the 3-year sample, not 2015
+        self.assertEqual(generated["status"], "success")
+        self.assertEqual(generated["mode"], "driven")
+        self.assertEqual(set(generated["numbers"].keys()), set(api_server.PRIZE_FIELDS))
+
+        with mock.patch.object(random, "random", return_value=0.0):
+            with mock.patch.object(random, "choice", side_effect=lambda seq: seq[0]):
+                status_det, _, det_gen = _wsgi_call(app, "GET", "/api/generate", "mode=driven")
+        self.assertEqual(status_det, 200)
+        self.assertEqual(det_gen["numbers"]["first"], "111111")
+        self.assertNotEqual(det_gen["numbers"]["first"], "999999")
+
+    def test_generate_modes_and_today_endpoint(self) -> None:
+        csv_path = self.tmp_path / "synthetic.csv"
+        self._build_mixed_window_fixture(csv_path)
+
+        holiday_date = datetime.date(2025, 4, 13)
+        app = api_server.create_app(
+            csv_path=csv_path,
+            today_provider=lambda: holiday_date,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+        )
+
+        status_today, _, today_body = _wsgi_call(app, "GET", "/api/today")
+        self.assertEqual(status_today, 200)
+        self.assertEqual(today_body["date"], "2025-04-13")
+        self.assertTrue(today_body["is_auspicious"])
+        self.assertIn("Songkran", today_body["context"])
+        self.assertEqual(today_body["day_name"], "Sunday")
+
+        for mode in ("pure", "driven", "thai"):
+            status, _, body = _wsgi_call(app, "GET", "/api/generate", f"mode={mode}")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["status"], "success")
+            self.assertEqual(body["mode"], mode)
+            self.assertEqual(len(body["numbers"]["first"]), 6)
+
+        # Default mode when omitted is pure
+        status_default, _, body_default = _wsgi_call(app, "GET", "/api/generate")
+        self.assertEqual(status_default, 200)
+        self.assertEqual(body_default["mode"], "pure")
+
+        # Invalid mode returns 400
+        status_bad, _, body_bad = _wsgi_call(app, "GET", "/api/generate", "mode=invalid")
+        self.assertEqual(status_bad, 400)
+        self.assertEqual(body_bad, {"error": "Invalid mode"})
+
+    def test_liveness_vs_readiness_when_initial_csv_missing(self) -> None:
+        missing_path = self.tmp_path / "missing.csv"
+        app = api_server.create_app(
+            csv_path=missing_path,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+        )
+
+        # Liveness stays 200 with existing keys intact, while reporting ready=False
+        status_h, _, health = _wsgi_call(app, "GET", "/health")
+        self.assertEqual(status_h, 200)
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["message"], "Thai Lottery API running")
+        self.assertTrue(health["live"])
+        self.assertFalse(health["ready"])
+        self.assertEqual(health["data_status"], "unavailable")
+        self.assertIsNone(health["snapshot"])
+
+        # Readiness returns 503 on both /ready and /health/ready
+        for ready_path in ("/ready", "/health/ready"):
+            status_r, _, ready = _wsgi_call(app, "GET", ready_path)
+            self.assertEqual(status_r, 503)
+            self.assertEqual(ready["status"], "not_ready")
+            self.assertTrue(ready["live"])
+            self.assertFalse(ready["ready"])
+            self.assertEqual(ready["data_status"], "unavailable")
+            self.assertIn("not found", ready["reason"].lower())
+
+        # Data-dependent endpoints return 503
+        for endpoint, qs in (
+            ("/api/info", ""),
+            ("/api/history", ""),
+            ("/api/stats", ""),
+            ("/api/generate", "mode=driven"),
+            ("/api/generate", "mode=thai"),
+        ):
+            status, _, body = _wsgi_call(app, "GET", endpoint, qs)
+            self.assertEqual(status, 503, f"Expected 503 for {endpoint}?{qs}")
+            self.assertFalse(body["ready"])
+            self.assertEqual(body["data_status"], "unavailable")
+
+        # Pure random and /api/today do not require CSV snapshot
+        status_pure, _, pure_body = _wsgi_call(app, "GET", "/api/generate", "mode=pure")
+        self.assertEqual(status_pure, 200)
+        self.assertIsNone(pure_body["snapshot"])
+
+        status_today, _, _ = _wsgi_call(app, "GET", "/api/today")
+        self.assertEqual(status_today, 200)
+
+    def test_malformed_initial_csv_variants_fail_readiness_cleanly(self) -> None:
+        malformed_cases = {
+            "empty.csv": "",
+            "missing_columns.csv": "date,first\n2025-01-16,123456\n",
+            "no_rows.csv": ",".join(FIELDNAMES) + "\n",
+            "bad_date.csv": ",".join(FIELDNAMES) + "\n16-01-2025,123456,,,,,,,,\n",
+            "duplicate_date.csv": (
+                ",".join(FIELDNAMES)
+                + "\n2025-01-16,123456,,,,,,,,\n2025-01-16,654321,,,,,,,,\n"
+            ),
+            "future_date.csv": ",".join(FIELDNAMES) + "\n2025-06-01,123456,,,,,,,,\n",
+            "bad_prize.csv": ",".join(FIELDNAMES) + "\n2025-01-16,12AB56,,,,,,,,\n",
+            "truncated_row.csv": ",".join(FIELDNAMES) + "\n2025-01-16,123456\n",
+            "no_prize_values.csv": ",".join(FIELDNAMES) + "\n2025-01-16,,,,,,,,,\n",
+        }
+
+        for filename, content in malformed_cases.items():
+            with self.subTest(case=filename):
+                path = self.tmp_path / filename
+                path.write_text(content, encoding="utf-8")
+                app = api_server.create_app(
+                    csv_path=path,
+                    today_provider=self._today,
+                    monotonic_clock=self._mono,
+                    wall_clock=self._wall,
+                )
+                status_h, _, health = _wsgi_call(app, "GET", "/health")
+                status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+                self.assertEqual(status_h, 200)
+                self.assertFalse(health["ready"])
+                self.assertEqual(status_r, 503)
+                self.assertEqual(ready["data_status"], "unavailable")
+                self.assertTrue(ready["reason"])
+
+    def test_ttl_refresh_valid_replacement_malformed_replacement_and_recovery(self) -> None:
+        csv_path = self.tmp_path / "live.csv"
+        _write_csv(
+            csv_path,
+            [
+                _make_row("2025-01-16", "111111", last2="11"),
+                _make_row("2025-02-01", "111111", last2="11"),
+            ],
+        )
+
+        app = api_server.create_app(
+            csv_path=csv_path,
+            refresh_policy="ttl",
+            refresh_interval_seconds=60,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+        )
+
+        status_r1, _, r1 = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r1, 200)
+        v1 = r1["snapshot"]["version"]
+        self.assertEqual(r1["snapshot"]["end_date"], "2025-02-01")
+        self.assertEqual(r1["snapshot"]["total_draws"], 2)
+
+        # Replace on disk with valid v2 BEFORE TTL expires -> bounded policy keeps v1
+        _write_csv(
+            csv_path,
+            [
+                _make_row("2025-01-16", "111111", last2="11"),
+                _make_row("2025-02-01", "111111", last2="11"),
+                _make_row("2025-03-01", "333333", last2="33"),
+            ],
+        )
+        self.monotonic_now[0] += 30.0
+        status_before, _, info_before = _wsgi_call(app, "GET", "/api/info")
+        self.assertEqual(status_before, 200)
+        self.assertEqual(info_before["snapshot"]["version"], v1)
+        self.assertEqual(info_before["data"]["total_draws"], 2)
+
+        # Advance past TTL -> atomically picks up v2 across all endpoints
+        self.monotonic_now[0] += 31.0
+        self.wall_now[0] += datetime.timedelta(seconds=61)
+        status_r2, _, r2 = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r2, 200)
+        v2 = r2["snapshot"]["version"]
+        self.assertNotEqual(v2, v1)
+        self.assertEqual(r2["snapshot"]["end_date"], "2025-03-01")
+        self.assertEqual(r2["snapshot"]["total_draws"], 3)
+
+        _, _, hist_v2 = _wsgi_call(app, "GET", "/api/history")
+        _, _, stats_v2 = _wsgi_call(app, "GET", "/api/stats")
+        self.assertEqual(hist_v2["snapshot"]["version"], v2)
+        self.assertEqual(stats_v2["snapshot"]["version"], v2)
+        self.assertEqual(hist_v2["data"]["first"]["total_appearances"], 3)
+        self.assertEqual(stats_v2["prize_analysis"]["first"]["total_appearances"], 3)
+
+        # Replace with malformed CSV and advance past TTL -> preserves last-known-good v2
+        # while marking readiness 503 and flagging stale/degraded metadata
+        csv_path.write_text("corrupt,header\nnot-a-date,bad\n", encoding="utf-8")
+        self.monotonic_now[0] += 61.0
+        self.wall_now[0] += datetime.timedelta(seconds=61)
+
+        status_h_bad, _, h_bad = _wsgi_call(app, "GET", "/health")
+        status_r_bad, _, r_bad = _wsgi_call(app, "GET", "/ready")
+        status_info_bad, headers_info_bad, info_bad = _wsgi_call(app, "GET", "/api/info")
+        status_hist_bad, _, hist_bad = _wsgi_call(app, "GET", "/api/history")
+
+        self.assertEqual(status_h_bad, 200)
+        self.assertTrue(h_bad["live"])
+        self.assertFalse(h_bad["ready"])
+        self.assertEqual(h_bad["data_status"], "degraded_malformed_replacement")
+
+        self.assertEqual(status_r_bad, 503)
+        self.assertFalse(r_bad["ready"])
+        self.assertEqual(r_bad["data_status"], "degraded_malformed_replacement")
+        self.assertEqual(r_bad["snapshot"]["version"], v2)
+        self.assertTrue(r_bad["snapshot"]["stale"])
+        self.assertTrue(r_bad["snapshot"]["degraded"])
+        self.assertIn("missing required columns", r_bad["snapshot"]["reload_error"].lower())
+
+        # Data endpoints still serve last-known-good v2 with explicit stale/degraded metadata
+        self.assertEqual(status_info_bad, 200)
+        self.assertEqual(headers_info_bad["Cache-Control"], "no-store")
+        self.assertEqual(info_bad["snapshot"]["version"], v2)
+        self.assertTrue(info_bad["snapshot"]["stale"])
+        self.assertTrue(info_bad["snapshot"]["degraded"])
+        self.assertEqual(info_bad["data"]["total_draws"], 3)
+        self.assertEqual(status_hist_bad, 200)
+        self.assertEqual(hist_bad["snapshot"]["version"], v2)
+        self.assertTrue(hist_bad["snapshot"]["stale"])
+
+        # Remove file completely and advance past TTL -> degraded_missing_source, still preserves v2
+        csv_path.unlink()
+        self.monotonic_now[0] += 61.0
+        status_r_missing, _, r_missing = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r_missing, 503)
+        self.assertEqual(r_missing["data_status"], "degraded_missing_source")
+        self.assertEqual(r_missing["snapshot"]["version"], v2)
+
+        # Restore exact same v2 bytes and advance past TTL -> recovers cleanly to ready=200
+        _write_csv(
+            csv_path,
+            [
+                _make_row("2025-01-16", "111111", last2="11"),
+                _make_row("2025-02-01", "111111", last2="11"),
+                _make_row("2025-03-01", "333333", last2="33"),
+            ],
+        )
+        self.monotonic_now[0] += 61.0
+        status_r2_recovered, _, r2_recovered = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r2_recovered, 200)
+        self.assertTrue(r2_recovered["ready"])
+        self.assertEqual(r2_recovered["snapshot"]["version"], v2)
+        self.assertFalse(r2_recovered["snapshot"]["stale"])
+        self.assertIsNone(r2_recovered["snapshot"]["reload_error"])
+
+        # Replace with a valid v3 file and advance past TTL -> swaps cleanly to v3
+        _write_csv(
+            csv_path,
+            [
+                _make_row("2025-01-16", "111111", last2="11"),
+                _make_row("2025-02-01", "111111", last2="11"),
+                _make_row("2025-03-01", "333333", last2="33"),
+                _make_row("2025-04-16", "444444", last2="44"),
+            ],
+        )
+        self.monotonic_now[0] += 61.0
+        status_r3, _, r3 = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r3, 200)
+        self.assertTrue(r3["ready"])
+        self.assertFalse(r3["snapshot"]["stale"])
+        self.assertFalse(r3["snapshot"]["degraded"])
+        self.assertIsNone(r3["snapshot"]["reload_error"])
+        self.assertEqual(r3["snapshot"]["total_draws"], 4)
+        self.assertEqual(r3["snapshot"]["end_date"], "2025-04-16")
+
+    def test_pinned_snapshot_policy_never_silently_swaps(self) -> None:
+        csv_path = self.tmp_path / "pinned.csv"
+        _write_csv(csv_path, [_make_row("2025-04-01", "777777", last2="77")])
+
+        app = api_server.create_app(
+            csv_path=csv_path,
+            refresh_policy="pinned",
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+            eager_load=True,
+        )
+
+        status_r1, _, r1 = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r1, 200)
+        pinned_version = r1["snapshot"]["version"]
+        self.assertTrue(r1["snapshot"]["pinned"])
+        self.assertEqual(r1["snapshot"]["refresh_policy"], "pinned")
+
+        # Delete the file and advance clock well beyond any TTL
+        csv_path.unlink()
+        self.monotonic_now[0] += 100000.0
+
+        status_r2, _, r2 = _wsgi_call(app, "GET", "/ready")
+        status_hist, _, hist = _wsgi_call(app, "GET", "/api/history")
+        status_gen, _, gen = _wsgi_call(app, "GET", "/api/generate", "mode=driven")
+
+        self.assertEqual((status_r2, status_hist, status_gen), (200, 200, 200))
+        self.assertEqual(r2["snapshot"]["version"], pinned_version)
+        self.assertEqual(hist["snapshot"]["version"], pinned_version)
+        self.assertEqual(gen["snapshot"]["version"], pinned_version)
+        self.assertEqual(hist["cache_seconds"], 0)
+        self.assertFalse(r2["snapshot"]["stale"])
+
+    def test_max_data_age_days_marks_stale_readiness(self) -> None:
+        csv_path = self.tmp_path / "aged.csv"
+        _write_csv(csv_path, [_make_row("2025-03-01", "555555", last2="55")])
+
+        # 2025-05-01 minus 2025-03-01 = 61 days (> 30)
+        app = api_server.create_app(
+            csv_path=csv_path,
+            refresh_policy="ttl",
+            refresh_interval_seconds=60,
+            max_data_age_days=30,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+        )
+
+        status_h, _, health = _wsgi_call(app, "GET", "/health")
+        status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+        status_info, headers_info, info = _wsgi_call(app, "GET", "/api/info")
+
+        self.assertEqual(status_h, 200)
+        self.assertTrue(health["live"])
+        self.assertFalse(health["ready"])
+        self.assertEqual(health["data_status"], "stale")
+
+        self.assertEqual(status_r, 503)
+        self.assertEqual(ready["data_status"], "stale")
+        self.assertEqual(ready["snapshot"]["latest_draw_age_days"], 61)
+        self.assertTrue(ready["snapshot"]["stale"])
+
+        self.assertEqual(status_info, 200)
+        self.assertTrue(info["snapshot"]["stale"])
+        self.assertEqual(headers_info["Cache-Control"], "no-store")
+
+        # Update with a fresh draw within 30 days and advance past TTL -> ready 200
+        _write_csv(
+            csv_path,
+            [
+                _make_row("2025-03-01", "555555", last2="55"),
+                _make_row("2025-04-16", "666666", last2="66"),
+            ],
+        )
+        self.monotonic_now[0] += 61.0
+        status_r_fresh, _, ready_fresh = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r_fresh, 200)
+        self.assertTrue(ready_fresh["ready"])
+        self.assertFalse(ready_fresh["snapshot"]["stale"])
+        self.assertEqual(ready_fresh["snapshot"]["latest_draw_age_days"], 15)
+
+    def test_configuration_validation(self) -> None:
+        csv_path = self.tmp_path / "dummy.csv"
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, refresh_policy="invalid")
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, refresh_interval_seconds=-1)
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, refresh_interval_seconds=100000)
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, max_data_age_days=-5)
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, window_years=0)
+
+    def test_environment_configuration_and_error_boundaries(self) -> None:
+        csv_path = self.tmp_path / "env_fixture.csv"
+        _write_csv(csv_path, [_make_row("2025-04-16", "888888", last2="88")])
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "LOTTERY_API_CSV_PATH": str(csv_path),
+                "LOTTERY_API_REFRESH_POLICY": "pinned",
+                "LOTTERY_API_MAX_DATA_AGE_DAYS": "30",
+                "LOTTERY_API_WINDOW_YEARS": "2",
+            },
+            clear=False,
+        ):
+            app = api_server.create_app(
+                today_provider=self._today,
+                monotonic_clock=self._mono,
+                wall_clock=self._wall,
+            )
+
+        status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r, 200)
+        self.assertTrue(ready["snapshot"]["pinned"])
+        self.assertEqual(ready["snapshot"]["sample"]["window_years"], 2)
+
+        analysis = app.get_analysis()
+        self.assertEqual(len(analysis.draws), 1)
+
+        # Unhandled internal exception returns 500 JSON with CORS headers
+        with mock.patch.object(app, "handle_request", side_effect=RuntimeError("boom")):
+            status_500, headers_500, body_500 = _wsgi_call(app, "GET", "/api/info")
+        self.assertEqual(status_500, 500)
+        self.assertEqual(headers_500["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(body_500["error"], "Internal server error")
+        self.assertIn("boom", body_500["message"])
+
+        # Unavailable app.get_analysis() raises SnapshotLoadError
+        missing_app = api_server.create_app(csv_path=self.tmp_path / "absent.csv")
+        with self.assertRaises(api_server.SnapshotLoadError):
+            missing_app.get_analysis()
+
+        # Invalid integer env var raises ValueError
+        with mock.patch.dict(
+            os.environ,
+            {"LOTTERY_API_REFRESH_INTERVAL_SECONDS": "not-an-int"},
+            clear=False,
+        ):
+            with self.assertRaises(ValueError):
+                api_server.create_app(csv_path=csv_path)
+
+
+if __name__ == "__main__":
+    unittest.main()
