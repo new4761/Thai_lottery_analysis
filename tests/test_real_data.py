@@ -14,7 +14,12 @@ import unittest
 from pathlib import Path
 
 from draw_dates import get_draw_dates, KNOWN_SHIFTS
-from validators import validate_csv_schema, validate_csv_integrity, validate_looker_csv
+from validators import (
+    validate_csv_schema,
+    validate_csv_integrity,
+    validate_looker_csv,
+    validate_raw_looker_parity,
+)
 from query import validate_dataset
 
 
@@ -290,6 +295,11 @@ class TestDataAccuracy(unittest.TestCase):
         # Looker should have all dates from results
         missing = dates_in_results - dates_in_looker
         self.assertEqual(len(missing), 0, f"Dates in results but not looker: {missing}")
+
+        # Exact multiset parity across all eras and draws (including leading zeros and duplicates)
+        parity = validate_raw_looker_parity(str(csv_path), str(looker_path))
+        self.assertEqual(parity["raw_record_count"], parity["looker_record_count"])
+        self.assertEqual(parity["unique_dates"], len(dates_in_results))
 
 
 if __name__ == "__main__":
