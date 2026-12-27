@@ -63,11 +63,62 @@ class GetDrawDatesTests(unittest.TestCase):
         ]
         self.assertEqual(result, expected)
 
+    def test_new_year_2027_draw_is_on_january_2(self):
+        dates = get_draw_dates("2026-12-17", "2027-01-15")
+        self.assertEqual(dates, [datetime.date(2027, 1, 2)])
+
+    def test_mid_january_2027_draw_is_on_january_17(self):
+        dates = get_draw_dates("2027-01-01", "2027-02-01")
+        self.assertEqual(
+            dates,
+            [datetime.date(2027, 1, 2), datetime.date(2027, 1, 17), datetime.date(2027, 2, 1)],
+        )
+
     def test_consistent_draws_per_year(self):
-        """Each full year should have 24 draws."""
-        result_2024 = get_draw_dates("2024-01-01", "2024-12-31")
-        # 2024 is leap year, but still 24 draws (2 per month)
-        self.assertEqual(len(result_2024), 24)
+        """A year has 24 draws, unless a draw moved into the year before."""
+        # The 1 January 2024 draw was held on 30 December 2023.
+        for year, expected in ((2022, 24), (2023, 25), (2024, 23), (2025, 24), (2027, 24)):
+            with self.subTest(year=year):
+                self.assertEqual(len(get_draw_dates(f"{year}-01-01", f"{year}-12-31")), expected)
+
+    def test_shifted_draw_belongs_to_the_range_holding_its_actual_date(self):
+        jan_2, jan_17, dec_30 = (
+            datetime.date(2027, 1, 2),
+            datetime.date(2027, 1, 17),
+            datetime.date(2023, 12, 30),
+        )
+        cases = [
+            # Moved later: the range may start on the actual date or end on the original one.
+            ("2027-01-02", "2027-01-15", [jan_2]),
+            ("2027-01-02", "2027-01-02", [jan_2]),
+            ("2027-01-03", "2027-01-16", []),
+            ("2026-12-17", "2027-01-01", []),
+            ("2027-01-17", "2027-01-31", [jan_17]),
+            ("2027-01-16", "2027-01-17", [jan_17]),
+            ("2027-01-16", "2027-01-16", []),
+            ("2027-01-18", "2027-01-31", []),
+            # Moved earlier, across a year boundary.
+            ("2023-12-17", "2023-12-31", [dec_30]),
+            ("2023-12-31", "2024-01-15", []),
+            ("2023-12-30", "2024-01-01", [dec_30]),
+            # Dates in KNOWN_SHIFTS that were never standard draw days add nothing.
+            ("2024-04-02", "2024-04-15", []),
+            # An unshifted range keeps both of its ends.
+            ("2027-02-01", "2027-02-16", [datetime.date(2027, 2, 1), datetime.date(2027, 2, 16)]),
+        ]
+        for start, end, expected in cases:
+            with self.subTest(start=start, end=end):
+                self.assertEqual(get_draw_dates(start, end), expected)
+
+    def test_splitting_a_range_never_loses_or_repeats_a_draw(self):
+        for start, end in (("2023-12-10", "2024-01-20"), ("2026-12-10", "2027-02-05")):
+            whole = get_draw_dates(start, end)
+            first, last = datetime.date.fromisoformat(start), datetime.date.fromisoformat(end)
+            for offset in range((last - first).days):
+                split = first + datetime.timedelta(days=offset)
+                with self.subTest(split=split):
+                    parts = get_draw_dates(first, split) + get_draw_dates(split + datetime.timedelta(days=1), last)
+                    self.assertEqual(parts, whole)
 
     def test_draws_are_sorted(self):
         """Draw dates should be in chronological order."""

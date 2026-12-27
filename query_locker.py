@@ -1,88 +1,175 @@
 import csv
-import re
+import io
+import os
+from pathlib import Path
 
-PRIZE_COLUMNS = ["first", "second", "third", "fourth", "fifth", "last2", "last3f", "last3b", "near1"]
-REQUIRED_COLUMNS = ["date", "first", "second", "third", "fourth", "fifth", "last2", "last3f", "last3b", "near1"]
-PRIZE_WIDTHS = {
-    "first": 6,
-    "second": 6,
-    "third": 6,
-    "fourth": 6,
-    "fifth": 6,
-    "last2": 2,
-    "last3f": 3,
-    "last3b": 3,
-    "near1": 6,
-}
+from atomic_files import replace_file, write_staged_copy
+from validators import (
+    DataIntegrityError,
+    FIELD_NAMES,
+    LOOKER_FIELD_NAMES,
+    PRIZE_ORDER,
+    PRIZE_WIDTHS,
+    make_diagnostic,
+    open_strict_csv,
+    parse_raw_prize_cell,
+    parse_strict_iso_date,
+    validate_csv_integrity,
+    validate_csv_schema,
+    validate_looker_csv,
+    validate_prize_number,
+)
+
+PRIZE_COLUMNS = list(PRIZE_ORDER)
+REQUIRED_COLUMNS = list(FIELD_NAMES)
 
 
 def sanitize_number(value):
-    digits_only = re.sub(r"\D", "", str(value).strip())
-    return digits_only
-
-
-def normalize_prize_value(prize_name, value):
-    cleaned = sanitize_number(value)
-    if not cleaned:
-        return ""
-
-    width = PRIZE_WIDTHS.get(prize_name, 0)
-    if width:
-        if len(cleaned) > width:
-            return ""
-        return cleaned.zfill(width)
+    """Validate and return an ASCII digit string without stripping or mangling characters."""
+    if not isinstance(value, str):
+        raise DataIntegrityError(
+            f"Prize value must be a string, got {type(value).__name__}",
+            [make_diagnostic("conversion_error", f"Expected string prize value, got {type(value).__name__}")],
+        )
+    cleaned = value.strip()
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+        raise DataIntegrityError(
+            f"Malformed non-digit prize value: '{value}'",
+            [make_diagnostic("conversion_error", f"Malformed non-digit prize value: '{value}'")],
+        )
     return cleaned
 
 
+def normalize_prize_value(prize_name, value, *, draw_date=None):
+    """Strictly validate a prize number, preserving leading zeros and rejecting width/format errors."""
+    return validate_prize_number(prize_name, value, draw_date=draw_date)
+
+
 def assert_required_columns(header):
+    if header is None:
+        raise DataIntegrityError(
+            "CSV has no header",
+            [make_diagnostic("missing_header", "CSV has no header")],
+        )
     missing = [col for col in REQUIRED_COLUMNS if col not in header]
     if missing:
-        raise ValueError(f"Missing required lottery columns: {', '.join(missing)}")
+        raise DataIntegrityError(
+            f"Missing required lottery columns: {', '.join(missing)}",
+            [make_diagnostic("missing_category", f"Missing required columns: {', '.join(missing)}")],
+        )
+    extra = [col for col in header if col not in REQUIRED_COLUMNS]
+    if extra:
+        raise DataIntegrityError(
+            f"Unexpected lottery columns: {', '.join(extra)}",
+            [make_diagnostic("unexpected_column", f"Unexpected columns: {', '.join(extra)}")],
+        )
 
 
 def is_iso_date(value):
-    return bool(re.match(r"^\d{4}-\d{2}-\d{2}$", (value or "").strip()))
+    try:
+        parse_strict_iso_date(value)
+        return True
+    except DataIntegrityError:
+        return False
 
 
-def append_prize_records(records, row_date, prize, raw_values):
-    values = (raw_values or "").strip()
-    if not values or not is_iso_date(row_date):
-        return
+def append_prize_records(records, row_date, prize, raw_values, *, row_number=None):
+    """Strictly parse a raw prize cell and append [date, prize_type, number] tuples."""
+    parsed_date = parse_strict_iso_date(row_date, context=f"row {row_number or '?'} date")
+    iso_date = parsed_date.isoformat()
+    numbers = parse_raw_prize_cell(
+        prize,
+        raw_values,
+        draw_date=iso_date,
+        row_number=row_number,
+    )
+    for number in numbers:
+        records.append([iso_date, prize, number])
 
-    for val in values.split(","):
-        normalized = normalize_prize_value(prize, val.strip())
-        if normalized:
-            records.append([row_date, prize, normalized])
+
+def serialize_looker_records(records):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(LOOKER_FIELD_NAMES)
+    writer.writerows(records)
+    return output.getvalue()
 
 
-def transform_lottery_data(input_filename, output_filename):
+def build_looker_records(input_filename, *, baseline_rows=None, today=None):
+    """Validate raw CSV and build deterministic sorted Looker records preserving multiplicity."""
+    validate_csv_schema(input_filename)
+    raw_info = validate_csv_integrity(
+        input_filename,
+        baseline_rows=baseline_rows,
+        today=today,
+    )
+
     records = []
-    invalid_rows = 0
-
-    with open(input_filename, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        if reader.fieldnames is None:
-            raise ValueError(f"CSV {input_filename} has no header")
+    with open_strict_csv(input_filename) as reader:
         assert_required_columns(reader.fieldnames)
 
-        for row in reader:
-            if not is_iso_date(row.get("date", "")):
-                invalid_rows += 1
-                continue
-
+        for row_number, row in enumerate(reader, start=2):
             for prize in PRIZE_COLUMNS:
-                append_prize_records(records, row["date"], prize, row.get(prize, ""))
+                append_prize_records(
+                    records,
+                    row.get("date", ""),
+                    prize,
+                    row.get(prize, ""),
+                    row_number=row_number,
+                )
 
-    if invalid_rows:
-        print(f"⚠️ Skipped {invalid_rows} rows in lottery_results.csv due invalid date format.")
     if not records:
-        print("⚠️ No lottery rows were available for Looker transform.")
+        raise DataIntegrityError(
+            "No lottery records were produced for Looker transform.",
+            [make_diagnostic("empty_dataset", "Looker transform produced zero records")],
+        )
 
     records.sort()
-    with open(output_filename, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["date", "prize_type", "number"])
-        writer.writerows(records)
+    return records, raw_info
+
+
+def transform_lottery_data(input_filename, output_filename, *, baseline_rows=None, today=None):
+    """Transform raw lottery CSV to Looker CSV with strict validation and atomic promotion.
+
+    Validates raw input, staged Looker output, and raw-to-Looker multiset parity before
+    replacing output_filename. On any error, output_filename is left completely untouched.
+    """
+    records, raw_info = build_looker_records(
+        input_filename,
+        baseline_rows=baseline_rows,
+        today=today,
+    )
+    serialized = serialize_looker_records(records)
+    serialized_bytes = serialized.encode("utf-8")
+
+    output_path = Path(output_filename)
+    temp_filename = None
+    try:
+        temp_filename = write_staged_copy(output_path, serialized)
+
+        looker_info = validate_looker_csv(
+            temp_filename,
+            today=today,
+            raw_csv_path=input_filename,
+            baseline_raw_rows=baseline_rows,
+        )
+
+        if output_path.exists() and output_path.read_bytes() == serialized_bytes:
+            os.remove(temp_filename)
+            temp_filename = None
+        else:
+            replace_file(temp_filename, output_filename)
+            temp_filename = None
+
+        return {
+            "record_count": len(records),
+            "raw_info": raw_info,
+            "looker_info": looker_info,
+        }
+    except Exception:
+        if temp_filename and os.path.exists(temp_filename):
+            os.remove(temp_filename)
+        raise
 
 
 if __name__ == "__main__":

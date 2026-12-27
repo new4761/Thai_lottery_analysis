@@ -5,7 +5,8 @@ concurrency:
 
 on:
   schedule:
-    - cron: '0 8 3,17 * *'  # Run at 15:00 Thailand time on 3rd and 17th
+    # 15:00 Thailand time on the 3rd and 17th, and again the next day in case results were late.
+    - cron: '0 8 3,4,17,18 * *'
   workflow_dispatch:
     inputs:
       start_date:
@@ -274,6 +275,10 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
         run: |
           python update_sheet_from_github.py
+
+      # Last, so valid recovered draws are still published while the run reports overdue data.
+      - name: ⏰ Fail if data is still overdue
+        run: python validators.py lottery_results.csv --max-age-days 60
 
       - name: 🧾 Build sync summary
         if: always()

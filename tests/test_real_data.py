@@ -14,7 +14,12 @@ import unittest
 from pathlib import Path
 
 from draw_dates import get_draw_dates, KNOWN_SHIFTS
-from validators import validate_csv_schema, validate_csv_integrity, validate_looker_csv
+from validators import (
+    validate_csv_schema,
+    validate_csv_integrity,
+    validate_looker_csv,
+    validate_raw_looker_parity,
+)
 from query import validate_dataset
 
 
@@ -72,13 +77,8 @@ class TestRealHistoricalData(unittest.TestCase):
         dates = [datetime.datetime.strptime(row["date"], "%Y-%m-%d").date() for row in self.raw_data]
         self.assertEqual(dates, sorted(dates))
 
-    def test_latest_date_reasonable(self):
-        """Latest date should be recent (within last 2 months)."""
-        if self.raw_data:
-            latest_date = datetime.datetime.strptime(self.raw_data[-1]["date"], "%Y-%m-%d").date()
-            today = datetime.date.today()
-            days_old = (today - latest_date).days
-            self.assertLess(days_old, 60, f"Latest data is {days_old} days old, expected < 60")
+    # Freshness is not tested here: the sync runs this suite before fetching, so overdue data
+    # would block its own repair. run_lottery_job.yml checks it after fetching instead.
 
     def test_all_rows_have_required_fields(self):
         """Every row should have date and at least some prize data."""
@@ -290,6 +290,11 @@ class TestDataAccuracy(unittest.TestCase):
         # Looker should have all dates from results
         missing = dates_in_results - dates_in_looker
         self.assertEqual(len(missing), 0, f"Dates in results but not looker: {missing}")
+
+        # Exact multiset parity across all eras and draws (including leading zeros and duplicates)
+        parity = validate_raw_looker_parity(str(csv_path), str(looker_path))
+        self.assertEqual(parity["raw_record_count"], parity["looker_record_count"])
+        self.assertEqual(parity["unique_dates"], len(dates_in_results))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@
 
 ## Operations
 
-**Data sync**: Runs automatically on the 3rd and 17th of each month at 15:00 Thailand time. The pipeline:
+**Data sync**: Runs automatically on the 3rd, 4th, 17th and 18th of each month at 15:00 Thailand time. The second day of each pair picks up late results and changes nothing if the data is already current. The pipeline:
 1. Fetches Thai lottery results from GLO API
 2. Transforms data for Looker Studio
 3. Commits updated CSVs to repository
