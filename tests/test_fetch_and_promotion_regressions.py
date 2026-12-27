@@ -223,6 +223,57 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
         self.assertEqual(self._sync(replies, today=D(2027, 2, 3)), [jan_17, feb_1])
         self.assertEqual(self._dates()[-2:], ["2027-01-17", "2027-02-01"])
 
+    def test_late_january_17_result_is_saved_by_the_next_day_run(self):
+        jan_17 = D(2027, 1, 17)
+        complete = row_to_api_payload(draw(jan_17))
+        partial = row_to_api_payload(draw(jan_17))
+        partial["response"]["result"]["data"]["fifth"]["number"].pop()
+        write_raw_csv(self.raw, [draw(date) for date in (DEC_1, D(2026, 12, 16), D(2027, 1, 2))])
+        before = sha256_file(self.raw)
+
+        # 17 January, while the draw is still running: nothing incomplete is saved.
+        self.assertEqual(self._sync({jan_17: UNPUBLISHED["top-level status, null response"]}, today=jan_17), [jan_17])
+        self.assertEqual(sha256_file(self.raw), before)
+        for reply in (partial, {"error": "busy"}):
+            with self.assertRaises(DataIntegrityError):
+                self._sync({jan_17: reply}, today=jan_17)
+            self.assertEqual(sha256_file(self.raw), before)
+
+        # 18 January: the draw is saved, and a repeated run asks for nothing and changes nothing.
+        self.assertEqual(self._sync({jan_17: complete}, today=D(2027, 1, 18)), [jan_17])
+        self.assertEqual(self._dates()[-1], "2027-01-17")
+        saved = sha256_file(self.raw)
+        self.assertEqual(self._sync({}, today=D(2027, 1, 18)), [])
+        self.assertEqual(sha256_file(self.raw), saved)
+
+    def test_manual_range_may_start_on_the_shifted_date(self):
+        for actual in (D(2027, 1, 2), D(2027, 1, 17)):
+            with self.subTest(actual=actual):
+                write_raw_csv(self.raw, [draw(DEC_1)])
+                replies = {actual: row_to_api_payload(draw(actual))}
+                self.assertEqual(self._sync(replies, today=actual, start_date=actual), [actual])
+                # Without an overwrite, the original date does not cause a second request.
+                original = actual - datetime.timedelta(days=1)
+                self.assertEqual(self._sync({}, today=actual, start_date=original), [])
+                self.assertEqual(
+                    self._sync(replies, today=actual, start_date=actual, overwrite_existing=True), [actual]
+                )
+
+    def test_manual_range_ending_on_the_original_date_requests_no_draw(self):
+        for original in (D(2027, 1, 1), D(2027, 1, 16)):
+            with self.subTest(original=original):
+                write_raw_csv(self.raw, [draw(DEC_1)])
+                before = sha256_file(self.raw)
+                self.assertEqual(self._sync({}, today=original, start_date=original, end_date=original), [])
+                self.assertEqual(sha256_file(self.raw), before)
+
+    def test_missing_january_2_is_requested_while_inside_the_lookback(self):
+        jan_2, jan_17, feb_1, feb_16 = D(2027, 1, 2), D(2027, 1, 17), D(2027, 2, 1), D(2027, 2, 16)
+        # The lookback from 16 February opens exactly on 2 January.
+        self.assertEqual(feb_16 - datetime.timedelta(days=query.RECOVERY_LOOKBACK_DAYS), jan_2)
+        write_raw_csv(self.raw, [draw(date) for date in (DEC_1, jan_17, feb_1, feb_16)])
+        self.assertEqual(self._sync({jan_2: row_to_api_payload(draw(jan_2))}, today=D(2027, 2, 17)), [jan_2])
+
 
 class ReplacedFileModeTests(OfflineNetworkGuardMixin, unittest.TestCase):
     def setUp(self):

@@ -46,6 +46,7 @@ def get_draw_dates(start_date="2010-03-01", end_date=None):
     """
     Get all expected lottery draw dates in the given range.
     Accounts for standard schedule and known holiday exceptions.
+    Both ends are inclusive and compared with the date each draw was actually held.
 
     Args:
         start_date: Start date (string YYYY-MM-DD or date object)
@@ -84,13 +85,14 @@ def get_draw_dates(start_date="2010-03-01", end_date=None):
         else:
             current = datetime.date(current.year, month + 1, 1)
 
-    # Apply known shifts (if original was scheduled, use shifted date instead)
-    shifted_dates = set()
+    # A shifted draw belongs to the range that holds its actual date, whether or not the
+    # original date is in range. No draw was held on the original date, so never return it.
     for original, shifted in KNOWN_SHIFTS.items():
-        if original in dates and start_date <= shifted <= end_date:
-            dates.discard(original)
+        if original.day not in STANDARD_DRAW_DAYS[original.month]:
+            continue
+        dates.discard(original)
+        if start_date <= shifted <= end_date:
             dates.add(shifted)
-            shifted_dates.add(shifted)
 
     return sorted(list(dates))
 

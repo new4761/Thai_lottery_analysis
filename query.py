@@ -12,7 +12,7 @@ except ImportError:
     requests = None
 
 from atomic_files import replace_file, write_staged_copy
-from draw_dates import KNOWN_SHIFTS, get_draw_dates
+from draw_dates import get_draw_dates
 from validators import (
     DataIntegrityError,
     FIELD_NAMES,
@@ -48,11 +48,6 @@ def parse_iso_date(value):
     return parse_strict_iso_date(value, context="CLI date")
 
 
-def is_missing_draw(date, known_dates):
-    """Return True if a scheduled date has no saved draw, on that date or its known shifted date."""
-    return date not in known_dates and KNOWN_SHIFTS.get(date) not in known_dates
-
-
 def get_pending_draw_dates(latest_known_date, end_date=None, *, known_dates=None):
     """List scheduled dates to request.
 
@@ -70,7 +65,7 @@ def get_pending_draw_dates(latest_known_date, end_date=None, *, known_dates=None
             date
             for date in candidate_dates
             if date > latest_known_date
-            or (known_dates is not None and is_missing_draw(date, known_dates))
+            or (known_dates is not None and date not in known_dates)
         ]
 
     return get_draw_dates(LOTTERY_START_DATE, end_date)
@@ -614,8 +609,8 @@ def collect_all_data(
     if start_date is not None:
         draw_dates = get_draw_dates(start_date, reference_date)
         if not overwrite_existing:
-            skipped_range = [date for date in draw_dates if not is_missing_draw(date, known_dates)]
-            draw_dates = [date for date in draw_dates if is_missing_draw(date, known_dates)]
+            skipped_range = [date for date in draw_dates if date in known_dates]
+            draw_dates = [date for date in draw_dates if date not in known_dates]
             if skipped_range:
                 skipped_start = skipped_range[0].isoformat()
                 skipped_end = skipped_range[-1].isoformat()
