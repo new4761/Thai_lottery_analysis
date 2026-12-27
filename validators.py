@@ -725,6 +725,17 @@ def validate_csv_integrity(
     )
 
 
+def validate_freshness(latest_date, max_age_days, *, today=None):
+    """Raise if the newest draw is max_age_days old or older.
+
+    Run this after fetching. Overdue data can still be valid, and fetching is what repairs it.
+    """
+    age = ((today or datetime.date.today()) - latest_date).days
+    if age >= max_age_days:
+        message = f"Newest draw {latest_date} is {age} days old, expected fewer than {max_age_days}"
+        raise DataIntegrityError(message, [make_diagnostic("stale_data", message, date=latest_date.isoformat())])
+
+
 def build_raw_multiset_from_rows(rows):
     """Build exact (date, prize_type, number) multiset and date set from validated raw rows."""
     multiset = Counter()
@@ -1078,6 +1089,13 @@ if __name__ == "__main__":
         help="Optional baseline raw CSV path to distinguish unchanged legacy anomalies",
     )
 
+    parser.add_argument(
+        "--max-age-days",
+        type=int,
+        default=None,
+        help="Fail if the newest draw is this many days old or older",
+    )
+
     args = parser.parse_args()
 
     try:
@@ -1107,6 +1125,10 @@ if __name__ == "__main__":
                 f"✅ Looker CSV & multiset parity valid: {looker_info['row_count']} records "
                 f"across {looker_info['unique_dates']} dates"
             )
+
+        if args.max_age_days is not None:
+            validate_freshness(info["latest_date"], args.max_age_days)
+            print(f"✅ Newest draw {info['latest_date']} is less than {args.max_age_days} days old")
     except Exception as e:
         print(f"❌ Validation failed: {e}")
         sys.exit(1)

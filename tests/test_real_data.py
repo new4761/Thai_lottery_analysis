@@ -77,13 +77,8 @@ class TestRealHistoricalData(unittest.TestCase):
         dates = [datetime.datetime.strptime(row["date"], "%Y-%m-%d").date() for row in self.raw_data]
         self.assertEqual(dates, sorted(dates))
 
-    def test_latest_date_reasonable(self):
-        """Latest date should be recent (within last 2 months)."""
-        if self.raw_data:
-            latest_date = datetime.datetime.strptime(self.raw_data[-1]["date"], "%Y-%m-%d").date()
-            today = datetime.date.today()
-            days_old = (today - latest_date).days
-            self.assertLess(days_old, 60, f"Latest data is {days_old} days old, expected < 60")
+    # Freshness is not tested here: the sync runs this suite before fetching, so overdue data
+    # would block its own repair. run_lottery_job.yml checks it after fetching instead.
 
     def test_all_rows_have_required_fields(self):
         """Every row should have date and at least some prize data."""

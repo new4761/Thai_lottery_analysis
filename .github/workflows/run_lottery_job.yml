@@ -276,6 +276,10 @@ jobs:
         run: |
           python update_sheet_from_github.py
 
+      # Last, so valid recovered draws are still published while the run reports overdue data.
+      - name: ⏰ Fail if data is still overdue
+        run: python validators.py lottery_results.csv --max-age-days 60
+
       - name: 🧾 Build sync summary
         if: always()
         run: |
