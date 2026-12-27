@@ -33,6 +33,9 @@ KNOWN_SHIFTS = {
     # Thai New Year (Songkran) - April typically shifted
     datetime.date(2024, 4, 13): datetime.date(2024, 4, 10),  # Songkran week shift
     datetime.date(2024, 4, 14): datetime.date(2024, 4, 10),  # Songkran day
+    # GLO notice dated 2026-11-16 (sales dates for the 2 and 17 January 2027 draws):
+    # https://api.glo.or.th/utility/file/download/bc40714e-fe37-4bfe-893d-b5d8ab7d5f45
+    datetime.date(2027, 1, 1): datetime.date(2027, 1, 2),  # New Year (Jan 1 -> Jan 2)
     # Add more known shifts as they're discovered
     # Format: if lottery would normally be on X, but was actually on Y
 }

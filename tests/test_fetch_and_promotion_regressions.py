@@ -5,6 +5,7 @@ envelopes below are assumptions about the GLO API, not recorded responses.
 """
 
 import datetime
+import functools
 import os
 from pathlib import Path
 import stat
@@ -146,7 +147,11 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
             return http_reply(reply)
 
         self.requested = requested
-        with mock.patch.object(query, "requests", fake_requests(post)), mock.patch.object(query.time, "sleep"):
+        # fetch_lottery_result() checks for future draws against the real clock; pin it to today.
+        inspect = functools.partial(query.inspect_lottery_response, today=today)
+        with mock.patch.object(query, "requests", fake_requests(post)), mock.patch.object(
+            query.time, "sleep"
+        ), mock.patch.object(query, "inspect_lottery_response", inspect):
             rows = query.collect_all_data(filename=self.raw, today=today, sleep_seconds=0, **kwargs)
             query.save_to_csv(rows, filename=self.raw, today=today)
         return requested
@@ -199,6 +204,19 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
         with mock.patch.object(query, "RECOVERY_LOOKBACK_DAYS", 47):
             pending = query.get_pending_draw_dates(D(2024, 2, 16), D(2024, 3, 1), known_dates=known)
         self.assertEqual(pending, [D(2024, 3, 1)])
+
+    def test_new_year_2027_sync_requests_january_2_and_never_january_1(self):
+        jan_2, today = D(2027, 1, 2), D(2027, 1, 3)
+        write_raw_csv(self.raw, [draw(date) for date in (NOV_1, NOV_16, DEC_1, D(2026, 12, 16))])
+        before = sha256_file(self.raw)
+        with self.assertRaises(DataIntegrityError):
+            self._sync({jan_2: {"error": "x"}}, today=today)
+        self.assertEqual(self.requested, [jan_2])
+        self.assertEqual(sha256_file(self.raw), before)
+
+        self.assertEqual(self._sync({jan_2: row_to_api_payload(draw(jan_2))}, today=today), [jan_2])
+        self.assertEqual(self._dates()[-1], "2027-01-02")
+        self.assertEqual(self._sync({}, today=today), [])
 
 
 class ReplacedFileModeTests(OfflineNetworkGuardMixin, unittest.TestCase):
