@@ -339,8 +339,10 @@ LOTTERY_API_WINDOW_YEARS=3                  # Trailing analysis sample window in
 
 - **`ttl` (default)**: Checks the CSV file at most once per `LOTTERY_API_REFRESH_INTERVAL_SECONDS`. When the file's SHA-256 hash changes, the replacement CSV is fully validated before atomically swapping the active snapshot. If a replacement is missing, unreadable, or malformed, the API keeps serving the last-known-good snapshot with `snapshot.stale=true`, `snapshot.degraded=true`, `Cache-Control: no-store`, and `GET /ready` returning `503` until a valid file is restored. Any other load error is handled the same way (`data_status=degraded_load_error`).
 - **`pinned`**: Loads and validates the CSV once and pins that exact snapshot version for the lifetime of the process without automatic reloads.
-- **Retry after a failed load**: The source is re-read on the next request at least 5 seconds after the failure (sooner if the TTL is shorter), not after a full TTL. With `pinned`, this applies only until the first snapshot loads.
-- **Accepted data**: The CSV must have exactly the ten raw columns, UTF-8 without a BOM, unique `YYYY-MM-DD` dates in ascending order that are not in the future, exact prize widths, the full prize counts for the draw's era (before or from 2015-09-01), and `near1` values adjacent to `first`. One bad row rejects the whole file.
+- **Retry after a failed load**: The source is re-read on the next data or `/ready` request at least 5 seconds after the failed load finished (sooner if the TTL is shorter), not after a full TTL. With `pinned`, this applies only until the first snapshot loads.
+- **Accepted data**: The CSV must have well-formed quoting (for example, `"0"6` and an unclosed quote are rejected), exactly the ten raw columns, UTF-8 without a BOM, unique `YYYY-MM-DD` dates in ascending order that are not in the future, exact prize widths, the full prize counts for the draw's era (before or from 2015-09-01), and `near1` values adjacent to `first`. One bad row rejects the whole file.
+- **Liveness**: `/health` and `/health/live` never read the CSV or wait for a load. They report the last completed check, and `refresh_due=true` means that check is out of date or has not happened yet. Use `/ready` to decide whether to send traffic.
+- **Caching**: `Cache-Control: max-age` and `cache_seconds` on data endpoints count down to the next refresh, or to the local midnight when the data passes `LOTTERY_API_MAX_DATA_AGE_DAYS` if that is sooner. Stale or degraded responses use `no-store` and `cache_seconds=0`.
 
 ---
 

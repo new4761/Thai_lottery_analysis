@@ -9,7 +9,7 @@ Usage:
     python api_server.py
 
 Endpoints:
-    GET /health        - Liveness check (always 200 while process is running)
+    GET /health        - Liveness check (always 200 while process is running; never reads data)
     GET /health/live   - Liveness alias
     GET /ready         - Data readiness check (200 when snapshot is valid & ready, 503 otherwise)
     GET /health/ready  - Readiness alias
@@ -23,7 +23,7 @@ Endpoints:
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 import hashlib
 from http import HTTPStatus
@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 from socketserver import ThreadingMixIn
+import stat
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -58,8 +59,9 @@ PRIZE_FIELDS: Tuple[str, ...] = (
 REQUIRED_COLUMNS: frozenset[str] = frozenset({"date", *PRIZE_FIELDS})
 
 # Raw dataset contract. This must accept and reject the same files as
-# validators.validate_csv_integrity() from issue #19 (without a baseline); the
-# test suite compares the two whenever that validator is available.
+# validators.validate_csv_integrity() from issue #19 (without a baseline), which
+# therefore also needs strict CSV quoting. The test suite compares the two
+# whenever that validator is available.
 ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 PRIZE_WIDTHS: Dict[str, int] = {
     "first": 6,
@@ -94,6 +96,12 @@ DEFAULT_REFRESH_INTERVAL_SECONDS = 3600
 MAX_REFRESH_INTERVAL_SECONDS = 86400
 # Upper bound on the wait before re-reading the source after a failed load.
 FAILED_LOAD_RETRY_SECONDS = 5
+DEGRADED_STATUS_BY_ERROR_KIND: Dict[Optional[str], str] = {
+    "missing": "degraded_missing_source",
+    "unreadable": "degraded_unreadable_source",
+    "malformed": "degraded_malformed_replacement",
+    "internal": "degraded_load_error",
+}
 DEFAULT_WINDOW_YEARS = 3
 MAX_WINDOW_YEARS = 100
 DEFAULT_CSV_FILENAME = "lottery_results.csv"
@@ -153,6 +161,8 @@ class SnapshotState:
     degraded: bool
     reason: Optional[str]
     latest_draw_age_days: Optional[int]
+    refresh_due: bool
+    cache_seconds: int
 
     def to_metadata(self) -> Optional[Dict[str, Any]]:
         """Serialize snapshot metadata for additive API responses."""
@@ -189,6 +199,19 @@ class SnapshotState:
         }
 
 
+@dataclass(frozen=True)
+class _LoadRecord:
+    """Outcome of the latest completed load, published by replacing the whole record."""
+
+    snapshot: Optional[DatasetSnapshot] = None
+    last_checked_at: Optional[str] = None
+    reload_error: Optional[str] = None
+    reload_error_kind: Optional[str] = None
+    last_reload_failed_at: Optional[str] = None
+    # Monotonic time of the next source read, or None to never read again.
+    next_load_at: Optional[float] = float("-inf")
+
+
 def _utc_now_iso(wall_clock: Callable[[], datetime.datetime]) -> str:
     now = wall_clock()
     if now.tzinfo is None:
@@ -196,6 +219,11 @@ def _utc_now_iso(wall_clock: Callable[[], datetime.datetime]) -> str:
     else:
         now = now.astimezone(datetime.timezone.utc)
     return now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _source_mtime_iso(stat_result: os.stat_result) -> str:
+    modified = datetime.datetime.fromtimestamp(stat_result.st_mtime, tz=datetime.timezone.utc)
+    return _utc_now_iso(lambda: modified)
 
 
 def _build_analysis_from_draws(
@@ -283,7 +311,7 @@ def _validate_and_parse_csv_bytes(
 
     parsed_rows: List[Tuple[datetime.date, Dict[str, str]]] = []
     try:
-        reader = csv.DictReader(io.StringIO(text, newline=""))
+        reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
         fieldnames = reader.fieldnames
         if not fieldnames:
             raise SnapshotLoadError(f"CSV has no header: {source_name}")
@@ -398,18 +426,11 @@ def _build_snapshot_from_bytes(
     holidays = sample_analysis.analyze_holiday_correlation()
 
     digest = hashlib.sha256(raw_bytes).hexdigest()
-    source_mtime = (
-        datetime.datetime.fromtimestamp(stat_result.st_mtime, tz=datetime.timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-
     return DatasetSnapshot(
         version=f"sha256:{digest[:16]}",
         sha256=digest,
         source=source_name,
-        source_mtime=source_mtime,
+        source_mtime=_source_mtime_iso(stat_result),
         source_size=stat_result.st_size,
         loaded_at=loaded_at,
         total_draws=len(all_draws),
@@ -474,199 +495,173 @@ class SnapshotManager:
         self.monotonic_clock = monotonic_clock
         self.wall_clock = wall_clock
 
-        self._lock = threading.RLock()
-        self._initialized = False
-        self._snapshot: Optional[DatasetSnapshot] = None
-        self._last_check_monotonic: Optional[float] = None
-        self._last_checked_at: Optional[str] = None
-        self._reload_error: Optional[str] = None
-        self._reload_error_kind: Optional[str] = None
-        self._last_reload_failed_at: Optional[str] = None
+        # Held for a whole load, so liveness must never take it.
+        self._load_lock = threading.Lock()
+        self._record = _LoadRecord()
 
     def get_state(self, force_refresh: bool = False) -> SnapshotState:
         """Return a consistent SnapshotState, refreshing according to policy."""
-        with self._lock:
-            now_mono = self.monotonic_clock()
-            should_load = force_refresh or not self._initialized
+        if force_refresh or self._is_load_due(self._record):
+            with self._load_lock:
+                # Another request may have finished the load while this one waited.
+                if force_refresh or self._is_load_due(self._record):
+                    self._attempt_load()
+        return self._build_state(self._record)
 
-            if not should_load:
-                wait_seconds = self._seconds_between_loads()
-                should_load = wait_seconds is not None and (
-                    self._last_check_monotonic is None
-                    or (now_mono - self._last_check_monotonic) >= wait_seconds
-                )
+    def peek_state(self) -> SnapshotState:
+        """Return the last published state without reading the source or waiting."""
+        return self._build_state(self._record)
 
-            if should_load:
-                self._attempt_load(now_mono)
+    def _is_load_due(self, record: _LoadRecord) -> bool:
+        return record.next_load_at is not None and self.monotonic_clock() >= record.next_load_at
 
-            return self._build_state_locked()
-
-    def _seconds_between_loads(self) -> Optional[int]:
-        """Return the current wait between source reads, or None to never re-read.
+    def _seconds_until_next_load(self, record: _LoadRecord) -> Optional[int]:
+        """Return the wait after a completed load, or None to never re-read.
 
         A failed load is retried after a short bounded wait instead of the full TTL.
         A pinned manager retries only until it has loaded its first snapshot.
         """
         if self.refresh_policy == "pinned":
-            return FAILED_LOAD_RETRY_SECONDS if self._snapshot is None else None
-        if self._reload_error is not None:
+            return FAILED_LOAD_RETRY_SECONDS if record.snapshot is None else None
+        if record.reload_error is not None:
             return min(FAILED_LOAD_RETRY_SECONDS, self.refresh_interval_seconds)
         return self.refresh_interval_seconds
 
-    def _attempt_load(self, now_mono: float) -> None:
+    def _attempt_load(self) -> None:
         """Load/refresh the snapshot, recording any failure and keeping last-known-good."""
-        self._initialized = True
-        self._last_check_monotonic = now_mono
+        previous = self._record
         checked_at = _utc_now_iso(self.wall_clock)
-        self._last_checked_at = checked_at
+        kind: Optional[str] = None
+        message: Optional[str] = None
+        snapshot = previous.snapshot
 
         try:
-            self._load_candidate(checked_at)
+            snapshot = self._load_candidate(previous.snapshot, checked_at)
+        except FileNotFoundError:
+            kind, message = "missing", f"CSV file not found: {self.csv_path.name}"
+        except OSError as exc:
+            kind = "unreadable"
+            message = f"Failed to read CSV: {exc.strerror or type(exc).__name__}"
+        except SnapshotLoadError as exc:
+            kind, message = "malformed", str(exc)
         except Exception as exc:
             # Fail closed: an unforeseen error must not leave the old snapshot "ready".
-            self._record_failure(
-                "internal",
-                f"Unexpected {type(exc).__name__} while loading {self.csv_path.name}",
-                checked_at,
-            )
+            kind = "internal"
+            message = f"Unexpected {type(exc).__name__} while loading {self.csv_path.name}"
 
-    def _load_candidate(self, checked_at: str) -> None:
-        """Read and validate the source, swapping the snapshot only on full success."""
-        try:
-            if not self.csv_path.exists():
-                raise FileNotFoundError(f"CSV file not found: {self.csv_path.name}")
-            if not self.csv_path.is_file():
-                raise SnapshotLoadError(f"CSV path is not a regular file: {self.csv_path.name}")
-
-            stat_result = self.csv_path.stat()
-            raw_bytes = self.csv_path.read_bytes()
-        except FileNotFoundError as exc:
-            self._record_failure("missing", str(exc), checked_at)
-            return
-        except OSError as exc:
-            self._record_failure("unreadable", f"Failed to read CSV: {exc}", checked_at)
-            return
-        except SnapshotLoadError as exc:
-            self._record_failure("malformed", str(exc), checked_at)
-            return
-
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        if self._snapshot is not None and self._snapshot.sha256 == digest:
-            self._reload_error = None
-            self._reload_error_kind = None
-            return
-
-        try:
-            candidate = _build_snapshot_from_bytes(
-                raw_bytes=raw_bytes,
-                csv_path=self.csv_path,
-                stat_result=stat_result,
-                window_years=self.window_years,
-                today=self.today_provider(),
-                loaded_at=checked_at,
-            )
-        except SnapshotLoadError as exc:
-            self._record_failure("malformed", str(exc), checked_at)
-            return
-
-        self._snapshot = candidate
-        self._reload_error = None
-        self._reload_error_kind = None
-
-    def _record_failure(self, kind: str, message: str, timestamp: str) -> None:
-        self._reload_error = message
-        self._reload_error_kind = kind
-        self._last_reload_failed_at = timestamp
-
-    def _build_state_locked(self) -> SnapshotState:
-        today = self.today_provider()
-
-        if self._snapshot is None:
-            reason = self._reload_error or "Dataset snapshot has not been loaded"
-            return SnapshotState(
-                snapshot=None,
-                refresh_policy=self.refresh_policy,
-                refresh_interval_seconds=self.refresh_interval_seconds,
-                max_data_age_days=self.max_data_age_days,
-                last_checked_at=self._last_checked_at,
-                reload_error=self._reload_error,
-                last_reload_failed_at=self._last_reload_failed_at,
-                data_status="unavailable",
-                ready=False,
-                stale=True,
-                degraded=False,
-                reason=reason,
-                latest_draw_age_days=None,
-            )
-
-        age_days = (today - self._snapshot.end_date).days
-        age_stale = (
-            self.max_data_age_days is not None
-            and age_days > self.max_data_age_days
+        record = _LoadRecord(
+            snapshot=snapshot,
+            last_checked_at=checked_at,
+            reload_error=message,
+            reload_error_kind=kind,
+            last_reload_failed_at=(
+                previous.last_reload_failed_at
+                if kind is None
+                else _utc_now_iso(self.wall_clock)
+            ),
+        )
+        # Count the wait from the end of the load, so slow reads cannot run back to back.
+        wait_seconds = self._seconds_until_next_load(record)
+        self._record = replace(
+            record,
+            next_load_at=(
+                None if wait_seconds is None else self.monotonic_clock() + wait_seconds
+            ),
         )
 
-        if self._reload_error is not None:
-            if self._reload_error_kind == "missing":
-                status = "degraded_missing_source"
-            elif self._reload_error_kind == "unreadable":
-                status = "degraded_unreadable_source"
-            elif self._reload_error_kind == "internal":
-                status = "degraded_load_error"
-            else:
-                status = "degraded_malformed_replacement"
-            return SnapshotState(
-                snapshot=self._snapshot,
-                refresh_policy=self.refresh_policy,
-                refresh_interval_seconds=self.refresh_interval_seconds,
-                max_data_age_days=self.max_data_age_days,
-                last_checked_at=self._last_checked_at,
-                reload_error=self._reload_error,
-                last_reload_failed_at=self._last_reload_failed_at,
-                data_status=status,
-                ready=False,
-                stale=True,
-                degraded=True,
-                reason=(
-                    f"Serving last-known-good snapshot {self._snapshot.version}; "
-                    f"refresh failed: {self._reload_error}"
-                ),
-                latest_draw_age_days=age_days,
-            )
+    def _load_candidate(
+        self,
+        current: Optional[DatasetSnapshot],
+        checked_at: str,
+    ) -> DatasetSnapshot:
+        """Read and validate the source, reusing the current snapshot for identical bytes."""
+        # Checked before opening, because opening a FIFO would block.
+        if self.csv_path.exists() and not self.csv_path.is_file():
+            raise SnapshotLoadError(f"CSV path is not a regular file: {self.csv_path.name}")
 
-        if age_stale:
-            return SnapshotState(
-                snapshot=self._snapshot,
-                refresh_policy=self.refresh_policy,
-                refresh_interval_seconds=self.refresh_interval_seconds,
-                max_data_age_days=self.max_data_age_days,
-                last_checked_at=self._last_checked_at,
-                reload_error=None,
-                last_reload_failed_at=self._last_reload_failed_at,
-                data_status="stale",
-                ready=False,
-                stale=True,
-                degraded=False,
-                reason=(
-                    f"Latest draw {self._snapshot.end_date.isoformat()} is {age_days} days old "
-                    f"(max allowed: {self.max_data_age_days})"
-                ),
-                latest_draw_age_days=age_days,
+        # Stat the open file, not the path, which may be replaced at any time.
+        with open(self.csv_path, "rb") as handle:
+            stat_result = os.fstat(handle.fileno())
+            if not stat.S_ISREG(stat_result.st_mode):
+                raise SnapshotLoadError(f"CSV path is not a regular file: {self.csv_path.name}")
+            raw_bytes = handle.read()
+
+        if current is not None and current.sha256 == hashlib.sha256(raw_bytes).hexdigest():
+            return replace(current, source_mtime=_source_mtime_iso(stat_result))
+
+        return _build_snapshot_from_bytes(
+            raw_bytes=raw_bytes,
+            csv_path=self.csv_path,
+            stat_result=stat_result,
+            window_years=self.window_years,
+            today=self.today_provider(),
+            loaded_at=checked_at,
+        )
+
+    def _cache_seconds(
+        self,
+        record: _LoadRecord,
+        snapshot: DatasetSnapshot,
+        age_days: int,
+    ) -> int:
+        """Return how long a ready response stays current: until the next refresh or age limit."""
+        if record.next_load_at is None:
+            return 0
+        seconds = record.next_load_at - self.monotonic_clock()
+        # The refresh interval is at most a day, so only the last ready day can end sooner.
+        if self.max_data_age_days is not None and age_days >= self.max_data_age_days:
+            stale_from = datetime.datetime.combine(
+                snapshot.end_date + datetime.timedelta(days=self.max_data_age_days + 1),
+                datetime.time.min,
             )
+            # Ages use the local calendar date, so the limit falls on local midnight.
+            seconds = min(seconds, stale_from.timestamp() - self.wall_clock().timestamp())
+        return max(0, int(seconds))
+
+    def _build_state(self, record: _LoadRecord) -> SnapshotState:
+        """Describe one published record, evaluating data age against today's date."""
+        snapshot = record.snapshot
+        age_days: Optional[int] = None
+        reason: Optional[str] = None
+        cache_seconds = 0
+
+        if snapshot is None:
+            status = "unavailable"
+            reason = record.reload_error or "Dataset snapshot has not been loaded"
+        else:
+            age_days = (self.today_provider() - snapshot.end_date).days
+            if record.reload_error is not None:
+                status = DEGRADED_STATUS_BY_ERROR_KIND[record.reload_error_kind]
+                reason = (
+                    f"Serving last-known-good snapshot {snapshot.version}; "
+                    f"refresh failed: {record.reload_error}"
+                )
+            elif self.max_data_age_days is not None and age_days > self.max_data_age_days:
+                status = "stale"
+                reason = (
+                    f"Latest draw {snapshot.end_date.isoformat()} is {age_days} days old "
+                    f"(max allowed: {self.max_data_age_days})"
+                )
+            else:
+                status = "ready"
+                cache_seconds = self._cache_seconds(record, snapshot, age_days)
 
         return SnapshotState(
-            snapshot=self._snapshot,
+            snapshot=snapshot,
             refresh_policy=self.refresh_policy,
             refresh_interval_seconds=self.refresh_interval_seconds,
             max_data_age_days=self.max_data_age_days,
-            last_checked_at=self._last_checked_at,
-            reload_error=None,
-            last_reload_failed_at=self._last_reload_failed_at,
-            data_status="ready",
-            ready=True,
-            stale=False,
-            degraded=False,
-            reason=None,
+            last_checked_at=record.last_checked_at,
+            reload_error=record.reload_error,
+            last_reload_failed_at=record.last_reload_failed_at,
+            data_status=status,
+            ready=status == "ready",
+            stale=status != "ready",
+            degraded=snapshot is not None and record.reload_error is not None,
+            reason=reason,
             latest_draw_age_days=age_days,
+            refresh_due=self._is_load_due(record),
+            cache_seconds=cache_seconds,
         )
 
 
@@ -782,8 +777,8 @@ class LotteryAPIApp:
         headers = dict(base_headers)
         if state.snapshot is not None:
             headers["X-Snapshot-Version"] = state.snapshot.version
-        if cacheable and state.ready and state.refresh_interval_seconds > 0:
-            headers["Cache-Control"] = f"public, max-age={state.refresh_interval_seconds}"
+        if cacheable and state.cache_seconds > 0:
+            headers["Cache-Control"] = f"public, max-age={state.cache_seconds}"
         else:
             headers["Cache-Control"] = "no-store"
         return headers
@@ -809,7 +804,8 @@ class LotteryAPIApp:
         self,
         base_headers: Dict[str, str],
     ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-        state = self.snapshot_manager.get_state()
+        # Liveness reports the last published state; it must not read data or wait for a load.
+        state = self.snapshot_manager.peek_state()
         return (
             200,
             self._headers_with_snapshot(base_headers, state, cacheable=False),
@@ -820,6 +816,7 @@ class LotteryAPIApp:
                 "ready": state.ready,
                 "data_status": state.data_status,
                 "reason": state.reason,
+                "refresh_due": state.refresh_due,
                 "snapshot": state.to_metadata(),
             },
         )
@@ -900,7 +897,7 @@ class LotteryAPIApp:
                 "status": "success",
                 "data": snap.history_data,
                 "period": snap.period_label,
-                "cache_seconds": state.refresh_interval_seconds,
+                "cache_seconds": state.cache_seconds,
                 "snapshot": state.to_metadata(),
             },
         )
@@ -1049,20 +1046,27 @@ class LotteryAPIApp:
         debug: bool = False,  # noqa: ARG002 - kept for compatibility
         quiet: bool = False,
     ) -> None:
-        """Warm up snapshot state and run the built-in WSGI HTTP server."""
-        state = self.warmup()
+        """Run the built-in WSGI HTTP server, loading the first snapshot in the background."""
         server = self.make_server(host=host, port=port, quiet=quiet)
         bound_host, bound_port = server.server_address[:2]
         if not quiet:
-            status_note = (
-                f"ready ({state.snapshot.version})"
-                if state.ready and state.snapshot
-                else f"not ready ({state.data_status}: {state.reason})"
-            )
-            print(
-                f"Thai Lottery API listening on http://{bound_host}:{bound_port} "
-                f"[policy={state.refresh_policy}, status={status_note}]"
-            )
+            print(f"Thai Lottery API listening on http://{bound_host}:{bound_port}", flush=True)
+
+        def load_first_snapshot() -> None:
+            state = self.warmup()
+            if not quiet:
+                status_note = (
+                    f"ready ({state.snapshot.version})"
+                    if state.ready and state.snapshot
+                    else f"not ready ({state.data_status}: {state.reason})"
+                )
+                print(
+                    f"Thai Lottery API data [policy={state.refresh_policy}, status={status_note}]",
+                    flush=True,
+                )
+
+        # A slow first read must not keep the liveness endpoint from answering.
+        threading.Thread(target=load_first_snapshot, daemon=True).start()
         try:
             server.serve_forever()
         finally:

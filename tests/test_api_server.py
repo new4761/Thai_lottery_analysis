@@ -10,6 +10,8 @@ Verifies:
 - Explicitly pinned snapshot policy
 - Data-age staleness threshold handling
 - Fail-closed readiness and prompt retry after failed loads
+- Liveness that never waits for a dataset read
+- Cache hints bounded by the next refresh and the data-age limit
 - Dataset contract parity with validators.validate_csv_integrity (issue #19)
 """
 
@@ -469,8 +471,8 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
         self.monotonic_now[0] += 61.0
         self.wall_now[0] += datetime.timedelta(seconds=61)
 
-        status_h_bad, _, h_bad = _wsgi_call(app, "GET", "/health")
         status_r_bad, _, r_bad = _wsgi_call(app, "GET", "/ready")
+        status_h_bad, _, h_bad = _wsgi_call(app, "GET", "/health")
         status_info_bad, headers_info_bad, info_bad = _wsgi_call(app, "GET", "/api/info")
         status_hist_bad, _, hist_bad = _wsgi_call(app, "GET", "/api/history")
 
@@ -592,8 +594,8 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
             wall_clock=self._wall,
         )
 
-        status_h, _, health = _wsgi_call(app, "GET", "/health")
         status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+        status_h, _, health = _wsgi_call(app, "GET", "/health")
         status_info, headers_info, info = _wsgi_call(app, "GET", "/api/info")
 
         self.assertEqual(status_h, 200)
@@ -711,8 +713,8 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
         with mock.patch.object(
             api_server, "_build_snapshot_from_bytes", side_effect=OverflowError("secret detail")
         ):
-            status_h, _, health = _wsgi_call(app, "GET", "/health")
             status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+            status_h, _, health = _wsgi_call(app, "GET", "/health")
             status_i, _, info = _wsgi_call(app, "GET", "/api/info")
 
         self.assertEqual((status_h, status_r, status_i), (200, 503, 200))
@@ -767,6 +769,232 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
         self.monotonic_now[0] += 1
         self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 200)
 
+    def test_malformed_quoting_never_replaces_good_data(self) -> None:
+        good_text = ",".join(FIELDNAMES) + "\n" + ",".join(
+            f'"{value}"' for value in _make_row("2025-01-16", "111111", last2="99").values()
+        )
+        corruptions = {
+            "joined": good_text.replace('"99"', '"0"6'),
+            "unclosed": good_text[:-1],
+        }
+        for name, corrupt in corruptions.items():
+            with self.subTest(case=name):
+                csv_path = self.tmp_path / f"{name}.csv"
+                csv_path.write_text(good_text, encoding="utf-8")
+                app = self._app(csv_path, refresh_interval_seconds=60)
+                _, _, before = _wsgi_call(app, "GET", "/ready")
+                self.assertTrue(before["ready"])
+
+                csv_path.write_text(corrupt, encoding="utf-8")
+                self.monotonic_now[0] += 60
+                status, _, ready = _wsgi_call(app, "GET", "/ready")
+                _, _, history = _wsgi_call(app, "GET", "/api/history")
+                self.assertEqual(status, 503)
+                self.assertEqual(ready["data_status"], "degraded_malformed_replacement")
+                self.assertEqual(ready["snapshot"]["version"], before["snapshot"]["version"])
+                self.assertEqual(history["data"]["last2"]["hot"], ["99"])
+
+    def _blocked_build(self) -> tuple[threading.Event, threading.Event, object]:
+        """Return (entered, release, patcher) that stalls dataset loading until released."""
+        entered, release = threading.Event(), threading.Event()
+        real_build = api_server._build_snapshot_from_bytes
+
+        def stalled(**kwargs: object) -> api_server.DatasetSnapshot:
+            entered.set()
+            release.wait(10)
+            return real_build(**kwargs)
+
+        return entered, release, mock.patch.object(
+            api_server, "_build_snapshot_from_bytes", side_effect=stalled
+        )
+
+    def test_liveness_answers_while_a_reload_is_stalled(self) -> None:
+        csv_path = self.tmp_path / "slow.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        app = self._app(csv_path, refresh_interval_seconds=60, eager_load=True)
+        old_version = _wsgi_call(app, "GET", "/ready")[2]["snapshot"]["version"]
+        server = app.make_server(host="127.0.0.1", port=0, quiet=True)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), serving.join(2)))
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        _write_csv(csv_path, [_make_row("2025-02-01", "222222")])
+        self.monotonic_now[0] += 60
+        results: list[dict] = []
+
+        def fetch_ready() -> None:
+            with urlopen(f"{base}/ready", timeout=15) as resp:
+                results.append(json.loads(resp.read()))
+
+        entered, release, patcher = self._blocked_build()
+        reader = threading.Thread(target=fetch_ready, daemon=True)
+        with patcher:
+            reader.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                for path in ("/health", "/health/live"):
+                    with urlopen(f"{base}{path}", timeout=1) as resp:
+                        health = json.loads(resp.read())
+                    self.assertEqual(health["snapshot"]["version"], old_version)
+                    self.assertTrue(health["refresh_due"])
+            finally:
+                release.set()
+                reader.join(5)
+
+        self.assertEqual(results[0]["snapshot"]["end_date"], "2025-02-01")
+        _, _, health = _wsgi_call(app, "GET", "/health")
+        self.assertEqual(health["snapshot"]["end_date"], "2025-02-01")
+        self.assertFalse(health["refresh_due"])
+
+    def test_health_never_starts_a_load(self) -> None:
+        csv_path = self.tmp_path / "cold.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        app = self._app(csv_path)
+        with mock.patch.object(
+            app.snapshot_manager, "_attempt_load", side_effect=AssertionError("loaded")
+        ):
+            status, _, health = _wsgi_call(app, "GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertFalse(health["ready"])
+        self.assertTrue(health["refresh_due"])
+
+    def test_run_accepts_liveness_requests_before_a_slow_first_load(self) -> None:
+        csv_path = self.tmp_path / "slow-start.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        app = self._app(csv_path)
+        bound, servers = threading.Event(), []
+        real_make_server = app.make_server
+
+        def capture_server(**kwargs: object) -> api_server.ThreadingWSGIServer:
+            servers.append(real_make_server(**kwargs))
+            bound.set()
+            return servers[0]
+
+        entered, release, patcher = self._blocked_build()
+        with patcher, mock.patch.object(app, "make_server", side_effect=capture_server):
+            running = threading.Thread(
+                target=app.run, kwargs={"host": "127.0.0.1", "port": 0, "quiet": True}, daemon=True
+            )
+            running.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(bound.wait(1), "server was not bound during the first load")
+                port = servers[0].server_address[1]
+                with urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                    self.assertFalse(json.loads(resp.read())["ready"])
+            finally:
+                release.set()
+                if bound.wait(5):
+                    servers[0].shutdown()
+                running.join(5)
+        self.assertFalse(running.is_alive())
+
+    def test_retry_delay_and_failure_time_start_when_a_slow_load_fails(self) -> None:
+        csv_path = self.tmp_path / "slow-fail.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+
+        def slow_failure(**_kwargs: object) -> None:
+            self.monotonic_now[0] += 6
+            self.wall_now[0] += datetime.timedelta(seconds=6)
+            raise api_server.SnapshotLoadError("bad data")
+
+        for ttl, expected_loads in ((3600, 1), (1, 1), (0, 4)):
+            with self.subTest(ttl=ttl):
+                app = self._app(csv_path, refresh_interval_seconds=ttl)
+                with mock.patch.object(
+                    api_server, "_build_snapshot_from_bytes", side_effect=slow_failure
+                ) as build:
+                    for _ in range(4):
+                        self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 503)
+                    self.assertEqual(build.call_count, expected_loads)
+                    state = app.snapshot_manager.peek_state()
+                    self.assertEqual(
+                        state.last_reload_failed_at, self.wall_now[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+                    )
+                    self.monotonic_now[0] += min(ttl, api_server.FAILED_LOAD_RETRY_SECONDS)
+                    _wsgi_call(app, "GET", "/ready")
+                    self.assertEqual(build.call_count, expected_loads + 1)
+
+    def test_cache_lifetime_ends_at_the_next_refresh(self) -> None:
+        csv_path = self.tmp_path / "cache.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        app = self._app(csv_path)
+        for elapsed, seconds in ((0, 3600), (3599, 1), (0.5, 0)):
+            self.monotonic_now[0] += elapsed
+            _, headers, history = _wsgi_call(app, "GET", "/api/history")
+            self.assertEqual(history["cache_seconds"], seconds)
+            self.assertEqual(
+                headers["Cache-Control"],
+                f"public, max-age={seconds}" if seconds else "no-store",
+            )
+
+        csv_path.write_text("bad", encoding="utf-8")
+        self.monotonic_now[0] += 1
+        _, headers, history = _wsgi_call(app, "GET", "/api/history")
+        self.assertTrue(history["snapshot"]["stale"])
+        self.assertEqual((headers["Cache-Control"], history["cache_seconds"]), ("no-store", 0))
+
+    def test_cache_lifetime_ends_when_data_becomes_too_old(self) -> None:
+        csv_path = self.tmp_path / "aging.csv"
+        _write_csv(csv_path, [_make_row("2025-04-16", "111111")])  # 15 days old on 2025-05-01
+        # Ten minutes before local midnight, which is when the data age increases.
+        self.wall_now[0] = datetime.datetime(2025, 5, 1, 23, 50).astimezone()
+
+        def cache_seconds(max_age: int) -> tuple[str, int]:
+            app = self._app(csv_path, max_data_age_days=max_age)
+            _, headers, history = _wsgi_call(app, "GET", "/api/history")
+            return headers["Cache-Control"], history["cache_seconds"]
+
+        self.assertEqual(cache_seconds(15), ("public, max-age=600", 600))
+        self.assertEqual(cache_seconds(16), ("public, max-age=3600", 3600))
+        self.assertEqual(cache_seconds(10**12), ("public, max-age=3600", 3600))
+        self.assertEqual(cache_seconds(14), ("no-store", 0))
+
+    def test_source_metadata_describes_the_file_that_was_read(self) -> None:
+        csv_path = self.tmp_path / "swapped.csv"
+        generations: dict[str, tuple[str, int]] = {}
+
+        def publish() -> None:
+            number = len(generations) + 1
+            staged = self.tmp_path / "staged.csv"
+            _write_csv(
+                staged,
+                [_make_row(f"2025-01-{day:02d}", f"{number:06d}") for day in range(1, number + 1)],
+            )
+            mtime = 1_700_000_000 + number * 3600
+            os.utime(staged, (mtime, mtime))
+            generations[f"{number:06d}"] = (
+                datetime.datetime.fromtimestamp(mtime, datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+                os.path.getsize(staged),
+            )
+            os.replace(staged, csv_path)
+
+        real_stat = Path.stat
+
+        def stat_then_swap(path: Path, **kwargs: object) -> os.stat_result:
+            result = real_stat(path, **kwargs)
+            if path == csv_path:
+                publish()
+            return result
+
+        publish()
+        app = self._app(csv_path)
+        with mock.patch.object(Path, "stat", stat_then_swap):
+            snapshot = app.snapshot_manager.get_state().snapshot
+        self.assertEqual(
+            (snapshot.source_mtime, snapshot.source_size),
+            generations[snapshot.all_draws[0]["first"]],
+        )
+
+        # Rewriting identical bytes keeps the version but reports the new file time.
+        os.utime(csv_path, (1_710_000_000, 1_710_000_000))
+        self.monotonic_now[0] += 3600
+        current = app.snapshot_manager.get_state().snapshot
+        self.assertEqual(current.source_mtime, "2024-03-09T16:00:00Z")
+
     def _contract_cases(self) -> dict[str, tuple[bool, str]]:
         """Return {case: (accepted, csv_text)} for the raw dataset contract."""
         header = ",".join(FIELDNAMES)
@@ -784,6 +1012,16 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
             "leading_zero_wraparound": (True, text(_make_row("2025-01-16", "000000"))),
             "last_pre_reform_day": (True, text(_make_row("2015-08-31", "111111"))),
             "first_post_reform_day": (True, text(_make_row("2015-09-01", "111111"))),
+            "blank_lines": (True, text(good, later).replace("\n", "\n\n")),
+            "line_break_padding": (True, text({**good, "last2": "12\n"})),
+            "no_final_newline": (True, text(good).rstrip("\n")),
+            "text_after_closing_quote": (False, text(good).replace('"12"', '"1"2')),
+            "text_after_empty_quotes": (False, text(good).replace('"12"', '""12')),
+            "space_after_closing_quote": (False, text(good).replace('"12"', '"12" ')),
+            "quote_inside_plain_cell": (False, text(good).replace('"12"', '1"2')),
+            "escaped_quote": (False, text(good).replace('"12"', '"1""2"')),
+            "unclosed_quote_at_end": (False, text(good).rstrip("\n").rstrip('"')),
+            "malformed_header_quote": (False, text(good, head=header.replace("date", '"da"te'))),
             "today": (True, text(_make_row("2025-05-01", "111111"))),
             "leap_day": (True, text(_make_row("2024-02-29", "111111"))),
             "tomorrow": (False, text(_make_row("2025-05-02", "111111"))),
@@ -845,7 +1083,7 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
                 try:
                     validators.validate_csv_integrity(csv_path, today=self.today)
                     shared_accepts = True
-                except ValueError:
+                except (ValueError, csv.Error):
                     shared_accepts = False
                 self.assertEqual(shared_accepts, accepted)
 
