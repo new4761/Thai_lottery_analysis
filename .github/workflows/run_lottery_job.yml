@@ -5,7 +5,8 @@ concurrency:
 
 on:
   schedule:
-    - cron: '0 8 3,17 * *'  # Run at 15:00 Thailand time on 3rd and 17th
+    # 15:00 Thailand time on the 3rd and 17th, and again the next day in case results were late.
+    - cron: '0 8 3,4,17,18 * *'
   workflow_dispatch:
     inputs:
       start_date:
