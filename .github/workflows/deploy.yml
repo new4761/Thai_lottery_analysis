@@ -111,31 +111,59 @@ jobs:
   notify-deployment:
     name: Notify Deployment
     runs-on: ubuntu-latest
-    needs: [test-and-validate, deploy-github-pages]
+    needs: [test-and-validate, build-generator, deploy-github-pages]
+    # Also runs after failed, cancelled or skipped jobs, so report only their real results.
     if: always()
 
     steps:
       - name: Check deployment status
+        id: status
+        env:
+          TESTS_RESULT: ${{ needs.test-and-validate.result }}
+          BUILD_RESULT: ${{ needs.build-generator.result }}
+          PAGES_RESULT: ${{ needs.deploy-github-pages.result }}
         run: |
-          echo "Deployment Status:"
-          echo "✅ Tests: PASSED"
-          echo "✅ Generator: BUILT"
-          echo "✅ GitHub Pages: DEPLOYED"
-          echo ""
-          echo "Generator available at:"
-          echo "📱 Web UI: https://new4761.github.io/tools/lottery/generator/lottery_generator_ui.html"
-          echo "📦 JS: https://new4761.github.io/tools/lottery/generator/lottery_generator_web.js"
-          echo ""
-          echo "Next automatic deployment: 3rd/17th of next month"
+          view_url=""
+          case "$TESTS_RESULT/$BUILD_RESULT/$PAGES_RESULT" in
+            success/success/success)
+              headline="✅ Generator deployed to GitHub Pages"
+              view_url="https://new4761.github.io/tools/lottery/generator/lottery_generator_ui.html"
+              ;;
+            *failure*) headline="❌ Generator deployment did not complete: a job failed" ;;
+            *cancelled*) headline="⚠️ Generator deployment did not complete: a job was cancelled" ;;
+            *) headline="⏭️ Generator was not deployed: a required job did not run" ;;
+          esac
+          results="Tests: ${TESTS_RESULT:-unknown}, Build: ${BUILD_RESULT:-unknown}, GitHub Pages: ${PAGES_RESULT:-unknown}"
+
+          echo "$headline"
+          echo "$results"
+          if [ -n "$view_url" ]; then
+            echo "📱 Web UI: $view_url"
+            echo "📦 JS: https://new4761.github.io/tools/lottery/generator/lottery_generator_web.js"
+          fi
+          echo "Next scheduled run: 3rd or 17th at 08:00 UTC"
+
+          {
+            echo "headline=$headline"
+            echo "results=$results"
+            echo "view_url=$view_url"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Comment on latest commit
         uses: actions/github-script@v9
         if: github.event_name == 'push'
+        env:
+          HEADLINE: ${{ steps.status.outputs.headline }}
+          RESULTS: ${{ steps.status.outputs.results }}
+          VIEW_URL: ${{ steps.status.outputs.view_url }}
         with:
           script: |
+            const { HEADLINE, RESULTS, VIEW_URL } = process.env
+            const lines = [HEADLINE, RESULTS]
+            if (VIEW_URL) lines.push(`📱 View: ${VIEW_URL}`)
             await github.request('POST /repos/{owner}/{repo}/commits/{commit_sha}/comments', {
               owner: context.repo.owner,
               repo: context.repo.repo,
               commit_sha: context.sha,
-              body: '✅ Generator deployed to GitHub Pages\n\n📱 View: https://new4761.github.io/tools/lottery/generator/lottery_generator_ui.html'
+              body: lines.join('\n\n')
             })
