@@ -332,13 +332,15 @@ LOTTERY_API_CSV_PATH=lottery_results.csv    # Path to dataset CSV
 LOTTERY_API_REFRESH_POLICY=ttl              # "ttl" (bounded periodic check, default) or "pinned"
 LOTTERY_API_REFRESH_INTERVAL_SECONDS=3600   # Refresh check interval for "ttl" policy (0..86400)
 LOTTERY_API_MAX_DATA_AGE_DAYS=              # Optional max age (days) of latest draw before /ready returns 503
-LOTTERY_API_WINDOW_YEARS=3                  # Trailing analysis sample window in years (default: 3)
+LOTTERY_API_WINDOW_YEARS=3                  # Trailing analysis sample window in years (1..100, default: 3)
 ```
 
 ### Snapshot Refresh & Malformed Replacement Policy
 
-- **`ttl` (default)**: Checks the CSV file at most once per `LOTTERY_API_REFRESH_INTERVAL_SECONDS`. When the file's SHA-256 hash changes, the replacement CSV is fully validated before atomically swapping the active snapshot. If a replacement is missing, unreadable, or malformed, the API keeps serving the last-known-good snapshot with `snapshot.stale=true`, `snapshot.degraded=true`, `Cache-Control: no-store`, and `GET /ready` returning `503` until a valid file is restored.
+- **`ttl` (default)**: Checks the CSV file at most once per `LOTTERY_API_REFRESH_INTERVAL_SECONDS`. When the file's SHA-256 hash changes, the replacement CSV is fully validated before atomically swapping the active snapshot. If a replacement is missing, unreadable, or malformed, the API keeps serving the last-known-good snapshot with `snapshot.stale=true`, `snapshot.degraded=true`, `Cache-Control: no-store`, and `GET /ready` returning `503` until a valid file is restored. Any other load error is handled the same way (`data_status=degraded_load_error`).
 - **`pinned`**: Loads and validates the CSV once and pins that exact snapshot version for the lifetime of the process without automatic reloads.
+- **Retry after a failed load**: The source is re-read on the next request at least 5 seconds after the failure (sooner if the TTL is shorter), not after a full TTL. With `pinned`, this applies only until the first snapshot loads.
+- **Accepted data**: The CSV must have exactly the ten raw columns, UTF-8 without a BOM, unique `YYYY-MM-DD` dates in ascending order that are not in the future, exact prize widths, the full prize counts for the draw's era (before or from 2015-09-01), and `near1` values adjacent to `first`. One bad row rejects the whole file.
 
 ---
 

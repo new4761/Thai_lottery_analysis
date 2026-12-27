@@ -27,9 +27,11 @@ from dataclasses import dataclass
 import datetime
 import hashlib
 from http import HTTPStatus
+import io
 import json
 import os
 from pathlib import Path
+import re
 from socketserver import ThreadingMixIn
 import threading
 import time
@@ -54,12 +56,46 @@ PRIZE_FIELDS: Tuple[str, ...] = (
     "near1",
 )
 REQUIRED_COLUMNS: frozenset[str] = frozenset({"date", *PRIZE_FIELDS})
+
+# Raw dataset contract. This must accept and reject the same files as
+# validators.validate_csv_integrity() from issue #19 (without a baseline); the
+# test suite compares the two whenever that validator is available.
+ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+PRIZE_WIDTHS: Dict[str, int] = {
+    "first": 6,
+    "second": 6,
+    "third": 6,
+    "fourth": 6,
+    "fifth": 6,
+    "last2": 2,
+    "last3f": 3,
+    "last3b": 3,
+    "near1": 6,
+}
+# GLO prize reform: last3f was introduced and last3b went from 4 to 2 numbers.
+POST_2015_ERA_START = datetime.date(2015, 9, 1)
+POST_2015_PRIZE_COUNTS: Dict[str, int] = {
+    "first": 1,
+    "second": 5,
+    "third": 10,
+    "fourth": 50,
+    "fifth": 100,
+    "last2": 1,
+    "last3f": 2,
+    "last3b": 2,
+    "near1": 2,
+}
+PRE_2015_PRIZE_COUNTS: Dict[str, int] = {**POST_2015_PRIZE_COUNTS, "last3f": 0, "last3b": 4}
+
 STATS_PRIZE_FIELDS: Tuple[str, ...] = ("first", "second", "last2")
 VALID_REFRESH_POLICIES: frozenset[str] = frozenset({"ttl", "pinned"})
 DEFAULT_REFRESH_POLICY = "ttl"
 DEFAULT_REFRESH_INTERVAL_SECONDS = 3600
 MAX_REFRESH_INTERVAL_SECONDS = 86400
+# Upper bound on the wait before re-reading the source after a failed load.
+FAILED_LOAD_RETRY_SECONDS = 5
 DEFAULT_WINDOW_YEARS = 3
+MAX_WINDOW_YEARS = 100
 DEFAULT_CSV_FILENAME = "lottery_results.csv"
 
 AVAILABLE_ENDPOINTS_MESSAGE = (
@@ -173,104 +209,127 @@ def _build_analysis_from_draws(
     return analysis
 
 
+def _parse_draw_date(value: str, line_no: int, today: datetime.date) -> datetime.date:
+    """Parse a strict zero-padded YYYY-MM-DD draw date that is not in the future."""
+    if not value:
+        raise SnapshotLoadError(f"Row {line_no} missing date")
+    if not ISO_DATE_RE.fullmatch(value):
+        raise SnapshotLoadError(
+            f"Row {line_no} has invalid date format: {value!r} (expected YYYY-MM-DD)"
+        )
+    try:
+        parsed = datetime.date.fromisoformat(value)
+    except ValueError as exc:
+        raise SnapshotLoadError(f"Row {line_no} has invalid calendar date: {value}") from exc
+    if parsed > today:
+        raise SnapshotLoadError(f"Row {line_no} has future date: {value}")
+    return parsed
+
+
+def _parse_prize_cell(field: str, value: str, line_no: int) -> List[str]:
+    """Split a prize cell into digit strings of the exact width, keeping leading zeros."""
+    if not value:
+        return []
+    tokens = [token.strip() for token in value.split(",")]
+    width = PRIZE_WIDTHS[field]
+    for token in tokens:
+        if not (token.isascii() and token.isdigit()):
+            raise SnapshotLoadError(f"Row {line_no} has malformed prize value in '{field}'")
+        if len(token) != width:
+            raise SnapshotLoadError(
+                f"Row {line_no} has invalid width in '{field}': "
+                f"'{token}' has {len(token)} digits, expected {width}"
+            )
+    return tokens
+
+
+def _validate_draw_completeness(
+    draw_date: datetime.date,
+    prizes: Dict[str, List[str]],
+    line_no: int,
+) -> None:
+    """Require the full prize set for the draw's era and near1 adjacent to first."""
+    expected_counts = (
+        PRE_2015_PRIZE_COUNTS if draw_date < POST_2015_ERA_START else POST_2015_PRIZE_COUNTS
+    )
+    for field, expected in expected_counts.items():
+        if len(prizes[field]) != expected:
+            raise SnapshotLoadError(
+                f"Row {line_no} has {len(prizes[field])} value(s) in '{field}', "
+                f"expected {expected} for a draw on {draw_date.isoformat()}"
+            )
+
+    first = int(prizes["first"][0])
+    expected_near1 = {f"{(first + step) % 1_000_000:06d}" for step in (-1, 1)}
+    if set(prizes["near1"]) != expected_near1:
+        raise SnapshotLoadError(
+            f"Row {line_no} has near1 values that are not adjacent to the first prize"
+        )
+
+
 def _validate_and_parse_csv_bytes(
     raw_bytes: bytes,
     source_name: str,
     today: datetime.date,
 ) -> List[Tuple[datetime.date, Dict[str, str]]]:
-    """Validate CSV schema, dates, and prize values and return chronologically sorted rows."""
+    """Validate the raw dataset contract and return the chronologically ordered rows."""
     if not raw_bytes:
         raise SnapshotLoadError(f"CSV file is empty: {source_name}")
 
     try:
-        text = raw_bytes.decode("utf-8-sig")
+        text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SnapshotLoadError(f"CSV file is not valid UTF-8: {exc}") from exc
 
+    parsed_rows: List[Tuple[datetime.date, Dict[str, str]]] = []
     try:
-        reader = csv.DictReader(text.splitlines())
+        reader = csv.DictReader(io.StringIO(text, newline=""))
         fieldnames = reader.fieldnames
         if not fieldnames:
             raise SnapshotLoadError(f"CSV has no header: {source_name}")
 
-        normalized_fields = {name.strip() for name in fieldnames if name is not None}
-        missing_columns = REQUIRED_COLUMNS - normalized_fields
+        missing_columns = REQUIRED_COLUMNS - set(fieldnames)
         if missing_columns:
             raise SnapshotLoadError(
                 f"CSV missing required columns: {', '.join(sorted(missing_columns))}"
             )
-
-        parsed_rows: List[Tuple[datetime.date, Dict[str, str]]] = []
-        seen_dates: Dict[str, int] = {}
-        rows_with_prize_data = 0
+        if len(fieldnames) != len(REQUIRED_COLUMNS):
+            raise SnapshotLoadError("CSV has duplicate or unexpected columns")
 
         for line_no, raw_row in enumerate(reader, start=2):
             if None in raw_row:
-                raise SnapshotLoadError(
-                    f"Row {line_no} has extra unheaded columns"
-                )
-            row: Dict[str, str] = {}
+                raise SnapshotLoadError(f"Row {line_no} has extra unheaded columns")
             for key, value in raw_row.items():
                 if value is None:
                     raise SnapshotLoadError(
                         f"Row {line_no} is missing value for column '{key}'"
                     )
-                row[key.strip()] = value.strip()
 
-            date_str = row.get("date", "")
-            if not date_str:
-                raise SnapshotLoadError(f"Row {line_no} missing date")
-
-            try:
-                parsed_date = datetime.datetime.strptime(date_str, "%Y-%m-%d").date()
-            except ValueError as exc:
-                raise SnapshotLoadError(
-                    f"Row {line_no} has invalid date format: {date_str}"
-                ) from exc
-
-            if parsed_date.isoformat() != date_str:
-                raise SnapshotLoadError(
-                    f"Row {line_no} has non-canonical date format: {date_str}"
-                )
-
-            if parsed_date > today:
-                raise SnapshotLoadError(
-                    f"Row {line_no} has future date: {date_str}"
-                )
-
-            if date_str in seen_dates:
-                raise SnapshotLoadError(
-                    f"Duplicate date: {date_str} (rows {seen_dates[date_str]} and {line_no})"
-                )
-            seen_dates[date_str] = line_no
-
-            row_has_prize = False
-            for field in PRIZE_FIELDS:
-                raw_val = row.get(field, "")
-                if not raw_val:
-                    continue
-                row_has_prize = True
-                tokens = [token.strip() for token in raw_val.split(",")]
-                if any(not token or not (token.isascii() and token.isdigit()) for token in tokens):
+            draw_date = _parse_draw_date(raw_row["date"].strip(), line_no, today)
+            if parsed_rows:
+                previous_date = parsed_rows[-1][0]
+                if draw_date == previous_date:
+                    raise SnapshotLoadError(f"Row {line_no} has duplicate date: {draw_date}")
+                if draw_date < previous_date:
                     raise SnapshotLoadError(
-                        f"Row {line_no} has malformed prize value in '{field}'"
+                        f"Row {line_no} is out of chronological order: "
+                        f"{draw_date} appears after {previous_date}"
                     )
-                row[field] = ",".join(tokens)
 
-            if row_has_prize:
-                rows_with_prize_data += 1
+            prizes = {
+                field: _parse_prize_cell(field, raw_row[field].strip(), line_no)
+                for field in PRIZE_FIELDS
+            }
+            _validate_draw_completeness(draw_date, prizes, line_no)
 
-            parsed_rows.append((parsed_date, row))
+            row = {"date": draw_date.isoformat()}
+            row.update((field, ",".join(tokens)) for field, tokens in prizes.items())
+            parsed_rows.append((draw_date, row))
     except csv.Error as exc:
         raise SnapshotLoadError(f"Malformed CSV syntax: {exc}") from exc
 
     if not parsed_rows:
         raise SnapshotLoadError("CSV has no data rows")
-
-    if rows_with_prize_data == 0:
-        raise SnapshotLoadError("CSV has no rows with prize data")
-
-    parsed_rows.sort(key=lambda item: item[0])
     return parsed_rows
 
 
@@ -291,7 +350,10 @@ def _build_snapshot_from_bytes(
     end_date = parsed_rows[-1][0]
     years_covered = end_date.year - start_date.year + 1
 
-    cutoff_date = end_date - datetime.timedelta(days=365 * window_years)
+    try:
+        cutoff_date = end_date - datetime.timedelta(days=365 * window_years)
+    except OverflowError:
+        cutoff_date = datetime.date.min
     sample_rows = [
         (draw_date, row)
         for draw_date, row in parsed_rows
@@ -398,8 +460,8 @@ class SnapshotManager:
             )
         if max_data_age_days is not None and max_data_age_days < 0:
             raise ValueError("max_data_age_days must be non-negative or None")
-        if window_years < 1:
-            raise ValueError("window_years must be at least 1")
+        if window_years < 1 or window_years > MAX_WINDOW_YEARS:
+            raise ValueError(f"window_years must be between 1 and {MAX_WINDOW_YEARS}")
 
         self.csv_path = Path(csv_path)
         self.refresh_policy = refresh_policy
@@ -425,31 +487,51 @@ class SnapshotManager:
         """Return a consistent SnapshotState, refreshing according to policy."""
         with self._lock:
             now_mono = self.monotonic_clock()
-            should_load = False
+            should_load = force_refresh or not self._initialized
 
-            if not self._initialized:
-                should_load = True
-            elif force_refresh:
-                should_load = True
-            elif self.refresh_policy == "ttl":
-                if (
+            if not should_load:
+                wait_seconds = self._seconds_between_loads()
+                should_load = wait_seconds is not None and (
                     self._last_check_monotonic is None
-                    or (now_mono - self._last_check_monotonic) >= self.refresh_interval_seconds
-                ):
-                    should_load = True
+                    or (now_mono - self._last_check_monotonic) >= wait_seconds
+                )
 
             if should_load:
                 self._attempt_load(now_mono)
 
             return self._build_state_locked()
 
+    def _seconds_between_loads(self) -> Optional[int]:
+        """Return the current wait between source reads, or None to never re-read.
+
+        A failed load is retried after a short bounded wait instead of the full TTL.
+        A pinned manager retries only until it has loaded its first snapshot.
+        """
+        if self.refresh_policy == "pinned":
+            return FAILED_LOAD_RETRY_SECONDS if self._snapshot is None else None
+        if self._reload_error is not None:
+            return min(FAILED_LOAD_RETRY_SECONDS, self.refresh_interval_seconds)
+        return self.refresh_interval_seconds
+
     def _attempt_load(self, now_mono: float) -> None:
-        """Attempt to load/refresh the snapshot while preserving last-known-good on failure."""
+        """Load/refresh the snapshot, recording any failure and keeping last-known-good."""
         self._initialized = True
         self._last_check_monotonic = now_mono
         checked_at = _utc_now_iso(self.wall_clock)
         self._last_checked_at = checked_at
 
+        try:
+            self._load_candidate(checked_at)
+        except Exception as exc:
+            # Fail closed: an unforeseen error must not leave the old snapshot "ready".
+            self._record_failure(
+                "internal",
+                f"Unexpected {type(exc).__name__} while loading {self.csv_path.name}",
+                checked_at,
+            )
+
+    def _load_candidate(self, checked_at: str) -> None:
+        """Read and validate the source, swapping the snapshot only on full success."""
         try:
             if not self.csv_path.exists():
                 raise FileNotFoundError(f"CSV file not found: {self.csv_path.name}")
@@ -528,6 +610,8 @@ class SnapshotManager:
                 status = "degraded_missing_source"
             elif self._reload_error_kind == "unreadable":
                 status = "degraded_unreadable_source"
+            elif self._reload_error_kind == "internal":
+                status = "degraded_load_error"
             else:
                 status = "degraded_malformed_replacement"
             return SnapshotState(

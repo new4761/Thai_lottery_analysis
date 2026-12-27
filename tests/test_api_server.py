@@ -9,6 +9,8 @@ Verifies:
 - Bounded TTL refresh, malformed/missing replacement fallback, and recovery
 - Explicitly pinned snapshot policy
 - Data-age staleness threshold handling
+- Fail-closed readiness and prompt retry after failed loads
+- Dataset contract parity with validators.validate_csv_integrity (issue #19)
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import api_server
+import validators
 
 
 FIELDNAMES = [
@@ -44,30 +47,30 @@ FIELDNAMES = [
 ]
 
 
-def _make_row(
-    date: str,
-    first: str,
-    second: str = "200001,200002",
-    third: str = "300001",
-    fourth: str = "400001",
-    fifth: str = "500001",
-    last2: str = "12",
-    last3f: str = "123",
-    last3b: str = "456",
-    near1: str = "100000",
-) -> dict[str, str]:
-    return {
+def _make_row(date: str, first: str, last2: str = "12", **overrides: str) -> dict[str, str]:
+    """Build a complete synthetic draw for the era the date belongs to."""
+
+    def numbers(start: int, count: int) -> str:
+        return ",".join(str(start + offset) for offset in range(count))
+
+    pre_reform = date < "2015-09-01"
+    first_number = int(first)
+    row = {
         "date": date,
         "first": first,
-        "second": second,
-        "third": third,
-        "fourth": fourth,
-        "fifth": fifth,
+        "second": numbers(200001, 5),
+        "third": numbers(300001, 10),
+        "fourth": numbers(400001, 50),
+        "fifth": numbers(500001, 100),
         "last2": last2,
-        "last3f": last3f,
-        "last3b": last3b,
-        "near1": near1,
+        "last3f": "" if pre_reform else "123,012",
+        "last3b": "456,457,458,459" if pre_reform else "456,045",
+        "near1": ",".join(
+            f"{(first_number + step) % 1_000_000:06d}" for step in (-1, 1)
+        ),
     }
+    row.update(overrides)
+    return row
 
 
 def _write_csv(path: Path, rows: list[dict[str, str]]) -> None:
@@ -127,14 +130,14 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
         return self.wall_now[0]
 
     def _build_mixed_window_fixture(self, csv_path: Path) -> None:
-        # Deliberately unsorted order, spanning 2015 (outside 3-year window) and 2024-2025 (inside).
+        # Spans 2015 (outside the 3-year window) and 2024-2025 (inside).
         rows = [
-            _make_row("2024-04-16", "111111", last2="11", last3f="111", last3b="112"),
-            _make_row("2015-01-16", "999999", last2="99", last3f="999", last3b="998"),
-            _make_row("2025-04-13", "111111", last2="11", last3f="111", last3b="112"),  # Songkran holiday
-            _make_row("2015-02-01", "999999", last2="99", last3f="999", last3b="998"),
-            _make_row("2015-02-16", "999999", last2="99", last3f="999", last3b="998"),
-            _make_row("2024-12-25", "222222", last2="22", last3f="222", last3b="223"),  # Cultural date
+            _make_row("2015-01-16", "999999", last2="99"),
+            _make_row("2015-02-01", "999999", last2="99"),
+            _make_row("2015-02-16", "999999", last2="99"),
+            _make_row("2024-04-16", "111111", last2="11"),
+            _make_row("2024-12-25", "222222", last2="22"),  # Cultural date
+            _make_row("2025-04-13", "111111", last2="11"),  # Songkran holiday
         ]
         _write_csv(csv_path, rows)
 
@@ -634,6 +637,8 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
             api_server.create_app(csv_path=csv_path, max_data_age_days=-5)
         with self.assertRaises(ValueError):
             api_server.create_app(csv_path=csv_path, window_years=0)
+        with self.assertRaises(ValueError):
+            api_server.create_app(csv_path=csv_path, window_years=api_server.MAX_WINDOW_YEARS + 1)
 
     def test_environment_configuration_and_error_boundaries(self) -> None:
         csv_path = self.tmp_path / "env_fixture.csv"
@@ -684,6 +689,171 @@ class ApiServerSyntheticFixtureTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 api_server.create_app(csv_path=csv_path)
+
+    def _app(self, csv_path: Path, **options: object) -> api_server.LotteryAPIApp:
+        return api_server.create_app(
+            csv_path=csv_path,
+            today_provider=self._today,
+            monotonic_clock=self._mono,
+            wall_clock=self._wall,
+            **options,
+        )
+
+    def test_unexpected_load_error_keeps_health_up_and_readiness_closed(self) -> None:
+        csv_path = self.tmp_path / "live.csv"
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        app = self._app(csv_path, refresh_interval_seconds=60)
+        _, _, before = _wsgi_call(app, "GET", "/ready")
+        self.assertTrue(before["ready"])
+
+        _write_csv(csv_path, [_make_row("2025-02-01", "222222")])
+        self.monotonic_now[0] += 60.0
+        with mock.patch.object(
+            api_server, "_build_snapshot_from_bytes", side_effect=OverflowError("secret detail")
+        ):
+            status_h, _, health = _wsgi_call(app, "GET", "/health")
+            status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+            status_i, _, info = _wsgi_call(app, "GET", "/api/info")
+
+        self.assertEqual((status_h, status_r, status_i), (200, 503, 200))
+        self.assertFalse(health["ready"])
+        self.assertEqual(ready["data_status"], "degraded_load_error")
+        self.assertIn("OverflowError", ready["reason"])
+        self.assertNotIn("secret detail", ready["reason"])
+        self.assertEqual(info["snapshot"]["version"], before["snapshot"]["version"])
+
+        self.monotonic_now[0] += api_server.FAILED_LOAD_RETRY_SECONDS
+        status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status_r, 200)
+        self.assertEqual(ready["snapshot"]["end_date"], "2025-02-01")
+
+    def test_earliest_representable_date_does_not_break_the_sample_window(self) -> None:
+        csv_path = self.tmp_path / "ancient.csv"
+        csv_path.write_text(",".join(FIELDNAMES) + "\n0002-01-01,123456,,,,,,,,\n", encoding="utf-8")
+        app = self._app(csv_path)
+        self.assertEqual(_wsgi_call(app, "GET", "/health")[0], 200)
+        self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 503)
+
+        # A complete draw satisfies the shared contract, so it loads without overflowing.
+        _write_csv(csv_path, [_make_row("0002-01-01", "123456")])
+        self.monotonic_now[0] += api_server.FAILED_LOAD_RETRY_SECONDS
+        self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 200)
+
+    def test_failed_first_load_is_retried_promptly_then_policy_applies(self) -> None:
+        for policy in ("ttl", "pinned"):
+            with self.subTest(policy=policy):
+                csv_path = self.tmp_path / f"late-{policy}.csv"
+                app = self._app(csv_path, refresh_policy=policy)
+                self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 503)
+
+                _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+                self.monotonic_now[0] += api_server.FAILED_LOAD_RETRY_SECONDS - 1
+                self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 503)
+                self.monotonic_now[0] += 1
+                status, _, ready = _wsgi_call(app, "GET", "/ready")
+                self.assertEqual(status, 200)
+
+                # Once loaded, the short retry no longer applies.
+                _write_csv(csv_path, [_make_row("2025-02-01", "222222")])
+                self.monotonic_now[0] += api_server.FAILED_LOAD_RETRY_SECONDS
+                _, _, later = _wsgi_call(app, "GET", "/ready")
+                self.assertEqual(later["snapshot"]["version"], ready["snapshot"]["version"])
+
+    def test_retry_never_waits_longer_than_a_shorter_ttl(self) -> None:
+        csv_path = self.tmp_path / "short.csv"
+        app = self._app(csv_path, refresh_interval_seconds=1)
+        self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 503)
+        _write_csv(csv_path, [_make_row("2025-01-16", "111111")])
+        self.monotonic_now[0] += 1
+        self.assertEqual(_wsgi_call(app, "GET", "/ready")[0], 200)
+
+    def _contract_cases(self) -> dict[str, tuple[bool, str]]:
+        """Return {case: (accepted, csv_text)} for the raw dataset contract."""
+        header = ",".join(FIELDNAMES)
+
+        def text(*rows: dict[str, str], head: str = header) -> str:
+            lines = [",".join(f'"{row[name]}"' for name in FIELDNAMES) for row in rows]
+            return "\n".join([head, *lines]) + "\n"
+
+        good = _make_row("2025-01-16", "111111")
+        later = _make_row("2025-02-01", "222222")
+        cases = {
+            "valid": (True, text(good, later)),
+            "crlf": (True, text(good, later).replace("\n", "\r\n")),
+            "padded_cells": (True, text({**good, "date": " 2025-01-16 ", "last2": " 12 "})),
+            "leading_zero_wraparound": (True, text(_make_row("2025-01-16", "000000"))),
+            "last_pre_reform_day": (True, text(_make_row("2015-08-31", "111111"))),
+            "first_post_reform_day": (True, text(_make_row("2015-09-01", "111111"))),
+            "today": (True, text(_make_row("2025-05-01", "111111"))),
+            "leap_day": (True, text(_make_row("2024-02-29", "111111"))),
+            "tomorrow": (False, text(_make_row("2025-05-02", "111111"))),
+            "unsorted": (False, text(later, good)),
+            "duplicate_date": (False, text(good, good)),
+            "bom": (False, "\ufeff" + text(good)),
+            "duplicate_column": (False, text(good, head=header.replace("near1", "first"))),
+            "extra_duplicate_column": (
+                False,
+                "\n".join(line + ',"111111"' for line in text(good).splitlines()).replace(
+                    'near1,"111111"', "near1,first"
+                ),
+            ),
+            "unexpected_column": (False, header + ",note\n" + text(good).split("\n")[1] + ",x\n"),
+            "padded_header": (False, text(good, head=header.replace("first", " first"))),
+            "stripped_leading_zero": (False, text({**good, "first": "11111"})),
+            "full_width_digits": (False, text({**good, "last2": "\uff11\uff12"})),
+            "empty_token": (False, text({**good, "last3b": "456,"})),
+            "only_first_prize": (
+                False,
+                text({**dict.fromkeys(FIELDNAMES, ""), "date": "2025-01-16", "first": "111111"}),
+            ),
+            "missing_fifth": (False, text({**good, "fifth": ""})),
+            "wrong_near1": (False, text({**good, "near1": "111110,111113"})),
+            "repeated_near1": (False, text({**good, "near1": "111110,111110"})),
+            "pre_reform_counts_after_reform": (
+                False,
+                text({**_make_row("2015-08-31", "111111"), "date": "2015-09-01"}),
+            ),
+        }
+        for bad_date in (
+            "", "2025-1-16", "20250116", "2025/01/16", "16-01-2025", "2025-02-29",
+            "2025-13-01", "0000-01-01", "2025-W03-4", "2025-01-16T00:00:00",
+            "\uff12\uff10\uff12\uff15-01-16",
+        ):
+            cases[f"date {bad_date!r}"] = (False, text({**good, "date": bad_date}))
+        return cases
+
+    def test_dataset_contract_accepts_and_rejects_expected_files(self) -> None:
+        for name, (accepted, content) in self._contract_cases().items():
+            with self.subTest(case=name):
+                csv_path = self.tmp_path / "contract.csv"
+                csv_path.write_bytes(content.encode("utf-8"))
+                app = self._app(csv_path)
+                status_h, _, _ = _wsgi_call(app, "GET", "/health")
+                status_r, _, ready = _wsgi_call(app, "GET", "/ready")
+                self.assertEqual(status_h, 200)
+                self.assertEqual(status_r, 200 if accepted else 503, ready["reason"])
+
+    @unittest.skipUnless(
+        hasattr(validators, "validate_rows_integrity"),
+        "needs the strict validators from issue #19",
+    )
+    def test_dataset_contract_matches_shared_validators(self) -> None:
+        for name, (accepted, content) in self._contract_cases().items():
+            with self.subTest(case=name):
+                csv_path = self.tmp_path / "contract.csv"
+                csv_path.write_bytes(content.encode("utf-8"))
+                try:
+                    validators.validate_csv_integrity(csv_path, today=self.today)
+                    shared_accepts = True
+                except ValueError:
+                    shared_accepts = False
+                self.assertEqual(shared_accepts, accepted)
+
+    def test_committed_dataset_satisfies_the_contract(self) -> None:
+        csv_path = Path(__file__).resolve().parent.parent / "lottery_results.csv"
+        app = api_server.create_app(csv_path=csv_path)
+        status, _, ready = _wsgi_call(app, "GET", "/ready")
+        self.assertEqual(status, 200, ready["reason"])
 
 
 if __name__ == "__main__":
