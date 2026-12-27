@@ -2,8 +2,8 @@ import csv
 import io
 import os
 from pathlib import Path
-import tempfile
 
+from atomic_files import replace_file, write_staged_copy
 from validators import (
     DataIntegrityError,
     FIELD_NAMES,
@@ -143,22 +143,9 @@ def transform_lottery_data(input_filename, output_filename, *, baseline_rows=Non
     serialized_bytes = serialized.encode("utf-8")
 
     output_path = Path(output_filename)
-    output_dir = output_path.parent if str(output_path.parent) else Path(".")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     temp_filename = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=str(output_dir),
-            prefix=f".{output_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temp_file:
-            temp_filename = temp_file.name
-            temp_file.write(serialized)
+        temp_filename = write_staged_copy(output_path, serialized)
 
         looker_info = validate_looker_csv(
             temp_filename,
@@ -171,7 +158,7 @@ def transform_lottery_data(input_filename, output_filename, *, baseline_rows=Non
             os.remove(temp_filename)
             temp_filename = None
         else:
-            os.replace(temp_filename, output_filename)
+            replace_file(temp_filename, output_filename)
             temp_filename = None
 
         return {

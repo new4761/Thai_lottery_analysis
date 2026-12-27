@@ -4,7 +4,6 @@ import datetime
 import io
 import os
 from pathlib import Path
-import tempfile
 import time
 
 try:
@@ -12,7 +11,8 @@ try:
 except ImportError:
     requests = None
 
-from draw_dates import get_draw_dates
+from atomic_files import replace_file, write_staged_copy
+from draw_dates import KNOWN_SHIFTS, get_draw_dates
 from validators import (
     DataIntegrityError,
     FIELD_NAMES,
@@ -47,7 +47,17 @@ def parse_iso_date(value):
     return parse_strict_iso_date(value, context="CLI date")
 
 
-def get_pending_draw_dates(latest_known_date, end_date=None):
+def is_missing_draw(date, known_dates):
+    """Return True if a scheduled date has no saved draw, on that date or its known shifted date."""
+    return date not in known_dates and KNOWN_SHIFTS.get(date) not in known_dates
+
+
+def get_pending_draw_dates(latest_known_date, end_date=None, *, known_dates=None):
+    """List scheduled dates to request.
+
+    With known_dates, this includes gaps inside the lookback window as well as dates after the
+    latest known draw, so a date reported as unpublished is requested again later.
+    """
     end_date = end_date or datetime.date.today()
 
     if latest_known_date:
@@ -55,7 +65,12 @@ def get_pending_draw_dates(latest_known_date, end_date=None):
         start_date_obj = datetime.datetime.strptime(LOTTERY_START_DATE, "%Y-%m-%d").date()
         start_date = max(start_date_obj, recovery_window_start).strftime("%Y-%m-%d")
         candidate_dates = get_draw_dates(start_date, end_date)
-        return [date for date in candidate_dates if date > latest_known_date]
+        return [
+            date
+            for date in candidate_dates
+            if date > latest_known_date
+            or (known_dates is not None and is_missing_draw(date, known_dates))
+        ]
 
     return get_draw_dates(LOTTERY_START_DATE, end_date)
 
@@ -151,25 +166,41 @@ def _coerce_expected_date(expected_date):
     return parse_strict_iso_date(expected_date, context="expected draw date")
 
 
-def is_unpublished_draw_response(payload, expected_date=None):
-    """Return True only when the API payload cleanly reports no published draw for expected_date.
+def is_success_envelope(payload):
+    """Return True only when the API explicitly reports success and nothing contradicts it.
 
-    Payloads with wrong/missing draw dates, unknown categories, or malformed structures return False
-    so strict validation rejects them with diagnostics rather than silently skipping them.
+    Requires statusCode 200 and a status of True, at the top level or inside response.
     """
     if not isinstance(payload, dict):
         return False
-
-    if "statusCode" in payload and payload["statusCode"] != 200:
+    status_code = payload.get("statusCode")
+    if isinstance(status_code, bool) or status_code != 200:
         return False
 
     response = payload.get("response")
-    if response is None:
-        return True
-    if not isinstance(response, dict):
+    levels = [payload, response] if isinstance(response, dict) else [payload]
+    if any(level.get(key) for level in levels for key in ("error", "errors")):
+        return False
+    statuses = [level["status"] for level in levels if "status" in level]
+    return bool(statuses) and all(status is True for status in statuses)
+
+
+def is_unpublished_draw_response(payload, expected_date=None):
+    """Return True only when a successful API reply explicitly has no draw for expected_date.
+
+    Error replies, missing keys, wrong/missing draw dates, unknown categories and malformed
+    structures return False, so callers retry and reject them instead of skipping the draw.
+    """
+    if not is_success_envelope(payload) or "response" not in payload:
         return False
 
-    result = response.get("result")
+    response = payload["response"]
+    if response is None:
+        return True
+    if not isinstance(response, dict) or "result" not in response:
+        return False
+
+    result = response["result"]
     if result is None:
         return True
     if not isinstance(result, dict):
@@ -188,7 +219,9 @@ def is_unpublished_draw_response(payload, expected_date=None):
     if expected_obj is not None and parsed_date != expected_obj:
         return False
 
-    data = result.get("data")
+    if "data" not in result:
+        return False
+    data = result["data"]
     if data is None:
         return True
     if not isinstance(data, dict):
@@ -420,6 +453,10 @@ def validate_lottery_response(payload, expected_date=None, *, today=None):
 
 
 def fetch_lottery_result(date):
+    """Return the validated payload for date, or None only if the API says it is unpublished.
+
+    Raises DataIntegrityError when every attempt fails, so a failure is never read as "no draw".
+    """
     if requests is None:
         raise ModuleNotFoundError(
             "No module named 'requests'. Network fetching requires the 'requests' package."
@@ -454,7 +491,6 @@ def fetch_lottery_result(date):
                 inspect_lottery_response(json_response, expected_date=date)
                 return json_response
             except DataIntegrityError as err:
-                last_error = str(err)
                 print(
                     f"⚠️ Invalid response for {date} (attempt {attempt}/{REQUEST_RETRIES}): {err}"
                 )
@@ -464,22 +500,14 @@ def fetch_lottery_result(date):
                 raise
         except DataIntegrityError:
             raise
-        except requests.RequestException as error:
-            last_error = str(error)
-            if attempt < REQUEST_RETRIES:
-                print(f"⚠️ Fetch attempt {attempt}/{REQUEST_RETRIES} for {date} failed: {error}")
-                time.sleep(REQUEST_RETRY_DELAY_SECONDS * attempt)
-            continue
         except Exception as error:
             last_error = str(error)
-            print(f"⚠️ Unexpected error for {date} (attempt {attempt}/{REQUEST_RETRIES}): {error}")
+            print(f"⚠️ Fetch attempt {attempt}/{REQUEST_RETRIES} for {date} failed: {error}")
             if attempt < REQUEST_RETRIES:
                 time.sleep(REQUEST_RETRY_DELAY_SECONDS * attempt)
-                continue
-            return None
 
-    print(f"❌ Failed for {date} after {REQUEST_RETRIES} attempts: {last_error}")
-    return None
+    message = f"Failed to fetch {date} after {REQUEST_RETRIES} attempts: {last_error}"
+    raise DataIntegrityError(message, [make_diagnostic("fetch_failed", message, date=date.isoformat())])
 
 
 def extract_lottery_data(lottery_result, expected_date=None, *, today=None):
@@ -579,16 +607,15 @@ def collect_all_data(
     latest_known_date = get_latest_local_draw_date(existing_data)
 
     all_data = {row["date"]: dict(row) for row in existing_data if row.get("date")}
+    known_dates = {parse_lottery_date(date) for date in all_data}
     reference_today = today or datetime.date.today()
     reference_date = end_date or reference_today
 
     if start_date is not None:
         draw_dates = get_draw_dates(start_date, reference_date)
-        if not overwrite_existing and latest_known_date:
-            draw_dates = [date for date in draw_dates if date > latest_known_date]
-            skipped_range = [
-                date for date in get_draw_dates(start_date, reference_date) if date <= latest_known_date
-            ]
+        if not overwrite_existing:
+            skipped_range = [date for date in draw_dates if not is_missing_draw(date, known_dates)]
+            draw_dates = [date for date in draw_dates if is_missing_draw(date, known_dates)]
             if skipped_range:
                 skipped_start = skipped_range[0].isoformat()
                 skipped_end = skipped_range[-1].isoformat()
@@ -599,7 +626,7 @@ def collect_all_data(
                 print("   Use --overwrite-existing to refresh them too.")
         source_note = "manual-range"
     else:
-        draw_dates = get_pending_draw_dates(latest_known_date, reference_date)
+        draw_dates = get_pending_draw_dates(latest_known_date, reference_date, known_dates=known_dates)
         source_note = "incremental"
 
     if not draw_dates:
@@ -616,7 +643,16 @@ def collect_all_data(
     rejection_diagnostics = []
 
     for date in draw_dates:
-        result = fetch_lottery_result(date)
+        try:
+            result = fetch_lottery_result(date)
+        except DataIntegrityError as err:
+            # Keep checking the other dates so one run reports every problem.
+            result = None
+            rejection_diagnostics.extend(
+                {**diagnostic, "date": diagnostic.get("date") or date.isoformat()}
+                for diagnostic in err.diagnostics
+            )
+            print(f"❌ No usable reply for {date}: {err}")
         if result is not None:
             if is_unpublished_draw_response(result, expected_date=date):
                 print(f"⚠️ No draw numbers returned for {date}; preserving existing data")
@@ -633,7 +669,8 @@ def collect_all_data(
     if rejection_diagnostics:
         raise DataIntegrityError(
             f"Rejected {len(rejection_diagnostics)} integrity violation(s) during draw collection; "
-            "existing valid rows were preserved and promotion was aborted.",
+            "existing valid rows were preserved and promotion was aborted so that no draw is skipped. "
+            "If a scheduled date had no draw because of a holiday, add it to KNOWN_SHIFTS in draw_dates.py.",
             rejection_diagnostics,
         )
 
@@ -645,6 +682,13 @@ def collect_all_data(
 
     if not successfully_added:
         print("ℹ️ No new draw dates were successfully fetched; using existing cached rows.")
+
+    for date in draw_dates:
+        if date.isoformat() not in all_data:
+            print(
+                f"⚠️ Scheduled draw {date} is still missing. It is requested again until it is more than "
+                f"{RECOVERY_LOOKBACK_DAYS} days older than the latest saved draw; after that use --start-date."
+            )
 
     coalesced_rows = [all_data[key] for key in sorted(all_data)]
     final_rows = coerce_and_sort_rows(coalesced_rows)
@@ -681,26 +725,13 @@ def _stage_and_validate_outputs(
     raw_validation = validate_dataset(coerced_rows, baseline_rows or [], today=today)
     raw_serialized = serialize_raw_rows(coerced_rows)
 
-    raw_dir = raw_path.parent if str(raw_path.parent) else Path(".")
-    raw_dir.mkdir(parents=True, exist_ok=True)
-
     temp_raw = None
     temp_looker = None
     looker_serialized = None
     looker_validation = None
 
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=str(raw_dir),
-            prefix=f".{raw_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as f:
-            temp_raw = f.name
-            f.write(raw_serialized)
+        temp_raw = write_staged_copy(raw_path, raw_serialized)
 
         validate_csv_schema(temp_raw)
         raw_validation = validate_csv_integrity(
@@ -718,21 +749,8 @@ def _stage_and_validate_outputs(
             )
             looker_serialized = serialize_looker_records(looker_records)
 
-            looker_path = Path(looker_filename) if looker_filename else raw_dir / LOOKER_RESULTS_FILE
-            looker_dir = looker_path.parent if str(looker_path.parent) else Path(".")
-            looker_dir.mkdir(parents=True, exist_ok=True)
-
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="",
-                dir=str(looker_dir),
-                prefix=f".{looker_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as lf:
-                temp_looker = lf.name
-                lf.write(looker_serialized)
+            looker_path = Path(looker_filename) if looker_filename else raw_path.parent / LOOKER_RESULTS_FILE
+            temp_looker = write_staged_copy(looker_path, looker_serialized)
 
             looker_validation = validate_looker_csv(
                 temp_looker,
@@ -787,7 +805,7 @@ def save_to_csv(
             temp_raw = None
             return raw_validation
 
-        os.replace(temp_raw, filename)
+        replace_file(temp_raw, filename)
         temp_raw = None
         return raw_validation
     finally:
@@ -804,10 +822,11 @@ def promote_lottery_outputs(
     existing_rows=None,
     today=None,
 ):
-    """Stage, validate (including raw-to-Looker multiset parity), and atomically promote both CSVs.
+    """Stage, validate (including raw-to-Looker multiset parity), and promote both CSVs.
 
     If any validation or conversion check fails, neither output file is modified and both retain
-    their exact pre-run content and SHA-256 hashes.
+    their exact pre-run content and SHA-256 hashes. Each file is replaced atomically, raw first; the
+    pair is not, so an OS error on the second replacement leaves new raw data beside the old Looker file.
     """
     (
         temp_raw,
@@ -831,7 +850,7 @@ def promote_lottery_outputs(
             os.remove(temp_raw)
             temp_raw = None
         else:
-            os.replace(temp_raw, raw_filename)
+            replace_file(temp_raw, raw_filename)
             temp_raw = None
 
         looker_path = Path(looker_filename)
@@ -839,7 +858,7 @@ def promote_lottery_outputs(
             os.remove(temp_looker)
             temp_looker = None
         else:
-            os.replace(temp_looker, looker_filename)
+            replace_file(temp_looker, looker_filename)
             temp_looker = None
 
         return {
