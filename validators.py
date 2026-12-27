@@ -1,4 +1,5 @@
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import csv
 import datetime
 from pathlib import Path
@@ -492,13 +493,28 @@ def validate_draw_row(row, *, today=None, row_number=None, row_status="new"):
     return parsed_date, parsed_prizes
 
 
+@contextmanager
+def open_strict_csv(csv_path):
+    """Open a CSV as a DictReader that rejects malformed quoting instead of repairing it.
+
+    By default Python reads the cell "0"6 as 06 and lets an unclosed quote swallow later rows.
+    """
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f, strict=True)
+        try:
+            yield reader
+        except csv.Error as err:
+            # DictReader.line_num is not updated for a row that fails, so ask the reader it wraps.
+            message = f"Malformed CSV near line {reader.reader.line_num} of {csv_path}: {err}"
+            raise DataIntegrityError(message, [make_diagnostic("malformed_csv", message)]) from err
+
+
 def validate_csv_schema(csv_path):
     """Validate raw lottery CSV has exact required columns with no duplicates or extra columns."""
     if not Path(csv_path).exists():
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+    with open_strict_csv(csv_path) as reader:
         if reader.fieldnames is None:
             raise DataIntegrityError(
                 f"CSV has no header: {csv_path}",
@@ -532,8 +548,7 @@ def validate_csv_schema(csv_path):
 
 def _load_raw_csv_rows(csv_path):
     validate_csv_schema(csv_path)
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+    with open_strict_csv(csv_path) as reader:
         return list(reader)
 
 
@@ -742,8 +757,7 @@ def _load_and_validate_looker_records(csv_path, *, today=None):
 
     reference_today = today or datetime.date.today()
 
-    with open(csv_path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+    with open_strict_csv(csv_path) as reader:
         if reader.fieldnames is None:
             raise DataIntegrityError(
                 f"Looker CSV has no header: {csv_path}",

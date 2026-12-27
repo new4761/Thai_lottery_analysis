@@ -205,7 +205,7 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
             pending = query.get_pending_draw_dates(D(2024, 2, 16), D(2024, 3, 1), known_dates=known)
         self.assertEqual(pending, [D(2024, 3, 1)])
 
-    def test_new_year_2027_sync_requests_january_2_and_never_january_1(self):
+    def test_january_2027_sync_requests_only_the_shifted_dates(self):
         jan_2, today = D(2027, 1, 2), D(2027, 1, 3)
         write_raw_csv(self.raw, [draw(date) for date in (NOV_1, NOV_16, DEC_1, D(2026, 12, 16))])
         before = sha256_file(self.raw)
@@ -217,6 +217,11 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
         self.assertEqual(self._sync({jan_2: row_to_api_payload(draw(jan_2))}, today=today), [jan_2])
         self.assertEqual(self._dates()[-1], "2027-01-02")
         self.assertEqual(self._sync({}, today=today), [])
+
+        jan_17, feb_1 = D(2027, 1, 17), D(2027, 2, 1)
+        replies = {date: row_to_api_payload(draw(date)) for date in (jan_17, feb_1)}
+        self.assertEqual(self._sync(replies, today=D(2027, 2, 3)), [jan_17, feb_1])
+        self.assertEqual(self._dates()[-2:], ["2027-01-17", "2027-02-01"])
 
 
 class ReplacedFileModeTests(OfflineNetworkGuardMixin, unittest.TestCase):

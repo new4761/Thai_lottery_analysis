@@ -67,6 +67,13 @@ class GetDrawDatesTests(unittest.TestCase):
         dates = get_draw_dates("2026-12-17", "2027-01-15")
         self.assertEqual(dates, [datetime.date(2027, 1, 2)])
 
+    def test_mid_january_2027_draw_is_on_january_17(self):
+        dates = get_draw_dates("2027-01-01", "2027-02-01")
+        self.assertEqual(
+            dates,
+            [datetime.date(2027, 1, 2), datetime.date(2027, 1, 17), datetime.date(2027, 2, 1)],
+        )
+
     def test_consistent_draws_per_year(self):
         """Each full year should have 24 draws."""
         result_2024 = get_draw_dates("2024-01-01", "2024-12-31")

@@ -22,6 +22,7 @@ from validators import (
     get_era_name,
     get_expected_prize_counts,
     make_diagnostic,
+    open_strict_csv,
     parse_strict_iso_date,
     validate_csv_integrity,
     validate_csv_schema,
@@ -89,8 +90,7 @@ def read_local_lottery_data(filename=LOTTERY_RESULTS_FILE):
     validate_csv_schema(filename)
 
     rows = []
-    with open(filename, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+    with open_strict_csv(filename) as reader:
         for row_number, row in enumerate(reader, start=2):
             if None in row and row[None]:
                 raise DataIntegrityError(

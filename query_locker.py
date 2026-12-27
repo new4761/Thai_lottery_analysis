@@ -11,6 +11,7 @@ from validators import (
     PRIZE_ORDER,
     PRIZE_WIDTHS,
     make_diagnostic,
+    open_strict_csv,
     parse_raw_prize_cell,
     parse_strict_iso_date,
     validate_csv_integrity,
@@ -104,8 +105,7 @@ def build_looker_records(input_filename, *, baseline_rows=None, today=None):
     )
 
     records = []
-    with open(input_filename, "r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
+    with open_strict_csv(input_filename) as reader:
         assert_required_columns(reader.fieldnames)
 
         for row_number, row in enumerate(reader, start=2):
