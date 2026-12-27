@@ -38,6 +38,7 @@ def _run_status_step(results):
             ["bash", "-e", "-c", _literal_block(STATUS_STEP, "run")],
             env={
                 "PATH": os.environ["PATH"],
+                "GITHUB_REPOSITORY": "owner/analysis",
                 "GITHUB_OUTPUT": str(output_file),
                 **_step_env(STATUS_STEP, context),
             },
@@ -69,10 +70,10 @@ def _run_comment_step(outputs):
 
 
 # (tests, build, pages) results -> expected headline
-SUCCESS_HEADLINE = "✅ Generator deployed to GitHub Pages"
-FAILED = "❌ Generator deployment did not complete: a job failed"
-CANCELLED = "⚠️ Generator deployment did not complete: a job was cancelled"
-SKIPPED = "⏭️ Generator was not deployed: a required job did not run"
+SUCCESS_HEADLINE = "✅ Generator files published to the gh-pages branch"
+FAILED = "❌ Generator publication did not complete: a job failed"
+CANCELLED = "⚠️ Generator publication did not complete: a job was cancelled"
+SKIPPED = "⏭️ Generator files were not published: a required job did not run"
 INCOMPLETE_RUNS = {
     ("failure", "skipped", "skipped"): FAILED,
     ("success", "failure", "skipped"): FAILED,
@@ -103,24 +104,37 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertIn("    if: always()\n", NOTIFY_JOB)
         self.assertIn(f"    needs: [{', '.join(REQUIRED_JOBS)}]\n", NOTIFY_JOB)
 
+    def test_notification_never_claims_a_deployment_or_links_to_a_site(self):
+        for claim in ("http://", "https://", "github.io", "deployed", "View:", "Web UI"):
+            with self.subTest(claim=claim):
+                self.assertNotIn(claim.lower(), NOTIFY_JOB.lower())
+
+    def test_reported_branch_path_matches_the_publish_step(self):
+        # The action publishes to its own repository's gh-pages branch unless told otherwise.
+        publish_job = WORKFLOW[: WORKFLOW.index(NOTIFY_JOB)]
+        for override in ("publish_branch:", "external_repository:"):
+            self.assertNotIn(override, publish_job)
+        path = re.search(r"destination_dir: (\S+)", publish_job).group(1)
+        self.assertIn(f"$GITHUB_REPOSITORY gh-pages:{path}.", STATUS_STEP)
+
     @unittest.skipUnless(shutil.which("bash"), "needs bash")
-    def test_success_is_announced_only_when_every_job_succeeded(self):
+    def test_publication_is_announced_only_when_every_job_succeeded(self):
         log, outputs = _run_status_step(("success", "success", "success"))
         self.assertEqual(outputs["headline"], SUCCESS_HEADLINE)
         self.assertIn(SUCCESS_HEADLINE, log)
-        self.assertIn(outputs["view_url"], log)
-        self.assertTrue(outputs["view_url"].startswith("https://new4761.github.io/"))
+        self.assertIn(outputs["note"], log)
+        self.assertIn("owner/analysis gh-pages:tools/lottery/generator", outputs["note"])
+        self.assertIn("does not confirm that any public site serves these files", outputs["note"])
 
         for results, headline in INCOMPLETE_RUNS.items():
             with self.subTest(results=results):
                 log, outputs = _run_status_step(results)
                 self.assertEqual(outputs["headline"], headline)
-                self.assertEqual(outputs["view_url"], "")
+                self.assertEqual(outputs["note"], "")
                 self.assertIn(headline, log)
                 self.assertNotIn("✅", log)
-                self.assertNotIn("https://", log)
                 tests, build, pages = (result or "unknown" for result in results)
-                self.assertIn(f"Tests: {tests}, Build: {build}, GitHub Pages: {pages}", log)
+                self.assertIn(f"Tests: {tests}, Build: {build}, gh-pages branch: {pages}", log)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("node"), "needs bash and node")
     def test_commit_comment_matches_the_job_results(self):
@@ -129,7 +143,7 @@ class DeployWorkflowTests(unittest.TestCase):
         self.assertEqual(request["commit_sha"], "abc")
         self.assertEqual(
             request["body"],
-            f"{SUCCESS_HEADLINE}\n\n{outputs['results']}\n\n📱 View: {outputs['view_url']}",
+            f"{SUCCESS_HEADLINE}\n\n{outputs['results']}\n\n{outputs['note']}",
         )
 
         for results, headline in INCOMPLETE_RUNS.items():
