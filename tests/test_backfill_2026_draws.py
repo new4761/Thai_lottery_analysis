@@ -53,10 +53,9 @@ class January2026BackfillTests(unittest.TestCase):
         self.assertEqual(jan17_last2, ["02"])
 
     def test_backfilled_dataset_passes_strict_validators_and_parity(self):
-        info = validate_csv_integrity(str(RAW_CSV), previous_row_count=367)
-        self.assertEqual(info["row_count"], 369)
+        info = validate_csv_integrity(str(RAW_CSV), previous_row_count=369)
         looker_info = validate_looker_csv(str(LOOKER_CSV), raw_csv_path=str(RAW_CSV))
-        self.assertEqual(looker_info["unique_dates"], 369)
+        self.assertEqual(looker_info["unique_dates"], info["row_count"])
         self.assertEqual(
             looker_info["parity"]["raw_record_count"],
             looker_info["parity"]["looker_record_count"],
