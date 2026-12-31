@@ -64,7 +64,7 @@ class GetDrawDatesTests(unittest.TestCase):
         self.assertEqual(result, expected)
 
     def test_new_year_2027_draw_is_on_january_2(self):
-        dates = get_draw_dates("2026-12-17", "2027-01-15")
+        dates = get_draw_dates("2026-12-18", "2027-01-15")
         self.assertEqual(dates, [datetime.date(2027, 1, 2)])
 
     def test_mid_january_2027_draw_is_on_january_17(self):
@@ -92,7 +92,7 @@ class GetDrawDatesTests(unittest.TestCase):
             ("2027-01-02", "2027-01-15", [jan_2]),
             ("2027-01-02", "2027-01-02", [jan_2]),
             ("2027-01-03", "2027-01-16", []),
-            ("2026-12-17", "2027-01-01", []),
+            ("2026-12-18", "2027-01-01", []),
             ("2027-01-17", "2027-01-31", [jan_17]),
             ("2027-01-16", "2027-01-17", [jan_17]),
             ("2027-01-16", "2027-01-16", []),

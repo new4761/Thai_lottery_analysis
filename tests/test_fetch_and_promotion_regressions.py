@@ -207,7 +207,7 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
 
     def test_january_2027_sync_requests_only_the_shifted_dates(self):
         jan_2, today = D(2027, 1, 2), D(2027, 1, 3)
-        write_raw_csv(self.raw, [draw(date) for date in (NOV_1, NOV_16, DEC_1, D(2026, 12, 16))])
+        write_raw_csv(self.raw, [draw(date) for date in (NOV_1, NOV_16, DEC_1, D(2026, 12, 17))])
         before = sha256_file(self.raw)
         with self.assertRaises(DataIntegrityError):
             self._sync({jan_2: {"error": "x"}}, today=today)
@@ -228,7 +228,7 @@ class LostDrawTests(OfflineNetworkGuardMixin, unittest.TestCase):
         complete = row_to_api_payload(draw(jan_17))
         partial = row_to_api_payload(draw(jan_17))
         partial["response"]["result"]["data"]["fifth"]["number"].pop()
-        write_raw_csv(self.raw, [draw(date) for date in (DEC_1, D(2026, 12, 16), D(2027, 1, 2))])
+        write_raw_csv(self.raw, [draw(date) for date in (DEC_1, D(2026, 12, 17), D(2027, 1, 2))])
         before = sha256_file(self.raw)
 
         # 17 January, while the draw is still running: nothing incomplete is saved.

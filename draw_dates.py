@@ -37,6 +37,8 @@ KNOWN_SHIFTS = {
     # https://api.glo.or.th/utility/file/download/bc40714e-fe37-4bfe-893d-b5d8ab7d5f45
     datetime.date(2027, 1, 1): datetime.date(2027, 1, 2),  # New Year (Jan 1 -> Jan 2)
     datetime.date(2027, 1, 16): datetime.date(2027, 1, 17),  # Teachers' Day (Jan 16 -> Jan 17)
+    # The GLO results API has no 16 December 2026 draw and returns this one for the 17th.
+    datetime.date(2026, 12, 16): datetime.date(2026, 12, 17),
     # Add more known shifts as they're discovered
     # Format: if lottery would normally be on X, but was actually on Y
 }
