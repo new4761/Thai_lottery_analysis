@@ -1,17 +1,22 @@
 /**
  * Thai Lottery Number Generator - Web Version
  *
- * Generates random lottery numbers with multiple modes:
- * 1. Pure Random - Cryptographically secure
- * 2. Data-Driven - Based on 3+ years of patterns
- * 3. Thai-Aware - Cultural luck & timing aware
- *
- * Usage: Can be embedded in web pages
+ * The static page uses Math.random() for entertainment. Embedders can supply
+ * their own number lists. This script includes no historical snapshot.
  */
 
 class ThaiLotteryGenerator {
     constructor(historicalData = null) {
-        this.historicalData = historicalData || {};
+        this.historicalData = {};
+        const fields = ["first", "second", "third", "fourth", "fifth", "near1", "last2", "last3f", "last3b"];
+        for (const field of fields) {
+            const values = historicalData?.[field]?.hot;
+            if (!Array.isArray(values)) continue;
+            // The short-prize helpers take the suffix of a pick and pad leading zeroes.
+            const pattern = field.startsWith("last") ? /^\d{1,6}$/ : /^\d{6}$/;
+            const hot = values.filter(value => typeof value === "string" && pattern.test(value));
+            if (hot.length) this.historicalData[field] = {hot};
+        }
         this.luckyNumbers = [
             "888888",  // 8 = prosperity
             "666666",  // 6 = smooth
@@ -23,9 +28,10 @@ class ThaiLotteryGenerator {
         ];
     }
 
-    /**
-     * Generate pure random numbers (cryptographically secure)
-     */
+    get hasNumberLists() {
+        return Object.keys(this.historicalData).length > 0;
+    }
+
     generatePureRandom() {
         return {
             first: this.random6digit(),
@@ -46,6 +52,8 @@ class ThaiLotteryGenerator {
      * Generate data-driven numbers (weighted by patterns)
      */
     generateDataDriven() {
+        if (!this.hasNumberLists) return this.generatePureRandom();
+
         return {
             first: this.weightedRandom6digit("first"),
             second: this.weightedRandomMultiple(5, "second"),
@@ -65,6 +73,8 @@ class ThaiLotteryGenerator {
      * Generate Thai-aware numbers (lucky + data-driven)
      */
     generateThaiAware() {
+        if (!this.hasNumberLists) return this.generatePureRandom();
+
         const today = new Date();
         const isAuspiciousDay = this.isThaiHoliday(today);
 
@@ -225,30 +235,23 @@ class ThaiLotteryGenerator {
      * Get info about generator modes
      */
     getInfo() {
-        return {
-            modes: {
-                pure_random: {
-                    name: "Pure Random",
-                    description: "Cryptographically secure, completely random",
-                    bias: "None",
-                },
-                data_driven: {
-                    name: "Data-Driven",
-                    description: "Weighted by 3+ years of historical patterns",
-                    bias: "40% historical hot numbers, 60% random",
-                },
-                thai_aware: {
-                    name: "Thai-Aware",
-                    description: "Considers Thai holidays and cultural luck",
-                    bias: "15% lucky sequences on auspicious days",
-                },
-            },
-            historicalData: {
-                totalDraws: "360+",
-                dateRange: "2010-2026",
-                focusPeriod: "2023-2026",
+        const modes = {
+            pure_random: {
+                name: "Pure Random",
+                description: "Random picks for entertainment only",
             },
         };
+        if (this.hasNumberLists) {
+            modes.data_driven = {
+                name: "Data-Driven",
+                description: "Mixes supplied number lists with random picks where available",
+            };
+            modes.thai_aware = {
+                name: "Thai-Aware",
+                description: "Also mixes in themed sequences on selected dates",
+            };
+        }
+        return {modes};
     }
 }
 
